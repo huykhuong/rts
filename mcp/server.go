@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -746,12 +747,24 @@ func handleFindSymbol(args map[string]json.RawMessage, id json.RawMessage, root 
 			}
 		}
 	}
-	resultText := refreshed + formatSymbolMatches(name, result.Symbols, result.MatchKind, idx)
+
+	// Still a miss: the class may be one this session's branch added. Its
+	// worktree is indexed the way record_feature resolves branch-only names,
+	// and that index is kept until the worktree's code moves.
+	var source, fromBranch string
+	if len(result.Symbols) == 0 {
+		if wt, found, ok := findInCheckout(root, name); ok {
+			idx, result, source = wt, found, "worktree"
+			fromBranch = fmt.Sprintf("# Found in this worktree's branch%s; the main checkout does not have it yet.\n", branchLabel(checkoutRoot))
+		}
+	}
+	resultText := refreshed + fromBranch + formatSymbolMatches(name, result.Symbols, result.MatchKind, idx)
 
 	logger.Log(Event{
 		Tool:          "find_symbol",
 		Name:          name,
 		Matches:       len(result.Symbols),
+		Source:        source,
 		ResponseChars: len(resultText),
 	})
 
@@ -765,6 +778,30 @@ func handleFindSymbol(args map[string]json.RawMessage, id json.RawMessage, root 
 
 	out, _ := json.Marshal(resp)
 	writeLine(string(out))
+}
+
+// findInCheckout looks name up in the session's own checkout when that is a
+// worktree rather than the main checkout. ok is false for a main-checkout
+// session, when the worktree cannot be indexed, and when it has no such name.
+func findInCheckout(root, name string) (*index.IndexFile, index.FindResult, bool) {
+	if checkoutRoot == "" || filepath.Clean(checkoutRoot) == filepath.Clean(root) {
+		return nil, index.FindResult{}, false
+	}
+	idx, err := index.CheckoutIndex(checkoutRoot)
+	if err != nil {
+		return nil, index.FindResult{}, false
+	}
+	found := index.Find(idx, name)
+	return idx, found, len(found.Symbols) > 0
+}
+
+// branchLabel names the branch checked out in dir for a sentence, or nothing
+// on a detached HEAD.
+func branchLabel(dir string) string {
+	if b := index.CurrentBranch(dir); b != "" {
+		return fmt.Sprintf(" (%s)", b)
+	}
+	return ""
 }
 
 func handleGetStats(id json.RawMessage, logger *EventLogger) {

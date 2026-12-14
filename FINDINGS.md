@@ -218,9 +218,30 @@ side effect, rather than siloed one store per checkout.
 directly rather than running `git rev-parse` — the MCP server is launched
 with an empty environment (`env: {}`), so `git` is not on its PATH there.
 
-Honest limit: a symbol added only on a worktree's own branch is not in the
-main index until that code reaches the main checkout, so `find_symbol` misses
-it there in the meantime.
+A symbol added only on a worktree's own branch is not in the main index
+until that code reaches the main checkout, and `find_symbol` used to miss it
+there in the meantime. The log showed what that cost: since 2026-11-01, 35
+distinct names missed in steroidd, and 9 of them are in the index today.
+`ChartLegendRow` missed on 2026-11-19 and its file first reached `dev` on
+2026-11-23; `AddMeetingScreenshot` missed 14 minutes before it merged.
+
+A miss now goes on to the session's own worktree, after the drift check and
+reindex of the main checkout. The worktree is indexed in memory, the way
+`record_feature` already resolved branch-only names, and never written, so
+no `.rts` appears in it (`index.CheckoutIndex`, now shared by both). The
+index is kept for the session with the fingerprints taken when it was built,
+and rebuilt only when they show the worktree's code has moved. On a steroidd
+worktree (89,692 symbols) the first lookup costs 1.0 to 1.8 s and later ones
+80 ms, the drift walk, plus about 13 MB held in memory. A hit says it comes
+from the branch, names the branch, and is logged with `"source":"worktree"`
+so these hits can be counted. Hits from the main index, and sessions in the
+main checkout, are answered exactly as before.
+
+Honest limits: a name the main index does have is answered from the main
+index even when the branch has moved it, so a worktree session can be given
+a line that is off on its branch, or a file its branch renamed. And a name
+missing from both indexes now costs a worktree session the extra 80 ms
+(1 s or more on the first) before the miss comes back.
 
 ### What it does not do
 
