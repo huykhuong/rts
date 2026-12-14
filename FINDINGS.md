@@ -653,6 +653,21 @@ not reading maps, and the class-name answer ("Part of: …") is unchanged: it
 already lists every map holding that class. The ranking was judged by
 reading a handful of real maps, not measured against sessions.
 
+To measure it, a `touchpoints` event in `~/.rts/events.jsonl` that opened a
+map with related maps carries `related_shown`, the names listed. A later
+`touchpoints` call in the same session that asks for one of those names
+(matched as features are, ignoring case) carries `followed_related`, the map
+that listed it. Only the first ask after a name is shown counts, and a map the
+session had already asked for before it was listed does not. The session is
+the server process (one per Claude Code session, subagents included), so the
+tracking lives in memory and is gone when the session ends. The answer the
+session sees is unchanged. To count maps opened that showed related maps,
+the names shown and how many were followed:
+
+```
+jq -s '[.[] | select(.tool == "touchpoints")] | {maps_with_related: map(select(.related_shown)) | length, related_shown: (map(.related_shown // [] | length) | add // 0), followed: map(select(.followed_related)) | length}' ~/.rts/events.jsonl
+```
+
 ### What it does not do yet
 
 - **No edges are read off the code.** Every edge is a session's claim, checked
