@@ -600,6 +600,38 @@ is removed unmerged. "Changed since" is judged against the reader's own
 checkout, so the session that wrote a map sees its branch's files as
 unchanged, and a session on `dev` sees them marked.
 
+### A map names the maps it shares code with
+
+Maps were islands. steroidd's graph on 2026-12-14 held 147 maps and 2,512
+members; 233 pairs of maps shared three or more members, yet only 3 of its
+1,426 edges pointed at a ref held only by another map, and opening a map
+never mentioned any other. A session reading "integration landscape board"
+had no way to learn that "integration landscape content board" covers the
+other half of the same code.
+
+An opened map now ends with up to three related maps, each with the members
+that link them:
+
+```
+Related maps (they share code with this one; call touchpoints with a name to open it):
+  integration landscape content board: Project::Systems::Logos, app/assets/images/visualizations/integration_landscape.html, +2
+  html board template registries: app/prompts/flows/reports/html_visual/_flow.yml, test/services/html_audit_test.rb, +2
+  html board templates: BoardAudit, test/services/html_audit_test.rb, +2
+```
+
+It is worked out when the map is read, from the members table; nothing new
+is stored. A member in 8 or more maps (`ContentElement::Template` is in 28)
+is ignored, a pair needs two shared members left after that, and each shared
+member counts 1/(n-1) for the n maps holding it, so two members only this
+pair holds outrank three that half the board maps hold. 117 of the 147 maps
+get at least one line (2.3 on average); the other 30 read exactly as before.
+All 147 take 0.16 s together.
+
+This only helps a session that opens a map. Nothing tells a session that is
+not reading maps, and the class-name answer ("Part of: …") is unchanged: it
+already lists every map holding that class. The ranking was judged by
+reading a handful of real maps, not measured against sessions.
+
 ### What it does not do yet
 
 - **No edges are read off the code.** Every edge is a session's claim, checked

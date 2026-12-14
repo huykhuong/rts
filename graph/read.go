@@ -161,9 +161,10 @@ func changedMembers(projectRoot, checkout string, members []Member) map[string]b
 
 // Touchpoints answers a feature name or a class name with readable text.
 //
-// A feature name returns that feature's map. A class or path returns every
-// feature it belongs to, then what it connects to within depth steps across
-// all maps — the "what else touches this" answer no single map holds.
+// A feature name returns that feature's map, then the few maps that share
+// the most telling code with it. A class or path returns every feature it
+// belongs to, then what it connects to within depth steps across all maps —
+// the "what else touches this" answer no single map holds.
 func Touchpoints(db *sql.DB, projectRoot, checkout string, idx *index.IndexFile, query string, depth int) (string, error) {
 	query = strings.TrimSpace(query)
 	if depth < 1 {
@@ -180,8 +181,13 @@ func Touchpoints(db *sql.DB, projectRoot, checkout string, idx *index.IndexFile,
 		if err != nil {
 			return "", err
 		}
+		related, err := relatedMaps(db, id)
+		if err != nil {
+			return "", err
+		}
 		var buf strings.Builder
 		renderFeature(&buf, projectRoot, checkout, f)
+		renderRelated(&buf, related)
 		return buf.String(), nil
 	}
 	if err != sql.ErrNoRows {
