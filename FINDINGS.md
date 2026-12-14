@@ -34,6 +34,10 @@ representations instead:
 - **Directory listing** — `list_directory` gives a depth-bounded tree with
   per-file line counts, so the next tool choice (skeleton vs. full read) is
   informed.
+- **Capped and ranged reads** — `view_file` returns a file over 2,000 lines or
+  40,000 chars as its first lines (a `.log` as its last lines) under a header
+  that says how to read on, and takes `offset`/`limit` for any line range. See
+  *Big files used to come back whole* below.
 
 Everything else Claude Code does is untouched.
 
@@ -605,6 +609,41 @@ unchanged, and a session on `dev` sees them marked.
 ---
 
 ## Known limitations
+
+### Big files used to come back whole
+
+Until December 2026 `view_file` skeletonized only Ruby, TypeScript and
+JavaScript files; every other file came back whole, with no cap, and the Bash
+hook blocks `head`/`tail`/`sed -n`, so a session had no way to read part of
+one. In the event log from 2026-10-15 on, 167 `view_file` reads of files over
+20k chars returned 18.1M chars: 53% of all `view_file` output. Most were `.log`
+and `.md`; the worst single read was a 5.1M-char `tmp/proofread/dev.log`.
+`get_stats` showed none of it, because a passthrough read counts as saving
+nothing.
+
+Now a whole-file read over 2,000 lines (native Read's default) or 40,000 chars
+(about 10k tokens) returns what fits from the start, or from the end for a
+`.log`, under a header giving the file's size, the lines shown and the
+`offset`/`limit` to ask for next. Lines carry their real numbers. A file within
+both caps comes back byte for byte as before. The char cap sits above the 99th
+percentile of `view_file` responses in the same log (about 27.5k chars), so
+ordinary reads never meet it: 25 of 5,147 reads went over it, and they carried
+14.5M chars beyond the cap. That is what the cap would have removed from those
+reads, not a measured session saving: a session that needs more of a file now
+asks for it in further calls. The event log keeps `naive_chars` at the whole
+file's size and adds `offset`, `limit` and `capped`, so capped reads now show
+their saving in `get_stats`.
+
+What it does not do:
+
+- A range is cut at 40,000 chars too, even when `limit` asked for more lines;
+  the header names the offset to continue from.
+- A single line over 40,000 chars (minified code, a log line holding a JSON
+  dump) is cut, and the rest of that line cannot be read through `view_file`.
+- Only the `.log` extension reads from the end. A rotated `production.log.1`
+  or a log with another extension reads from the start.
+- Skeleton output is not capped. It has not been a problem in the log, but a
+  very large Ruby or TypeScript file could still produce a large skeleton.
 
 ### Small files carry a small net cost
 

@@ -245,7 +245,8 @@ func writeContext(w io.Writer, context string) error {
 // It names the alternative tool explicitly so the model has an obvious
 // next action.
 const denyMessage = "Native file access is disabled for this project. " +
-	"Use the view_file MCP tool instead (or view_bionic_skeleton / view_bionic_method for Ruby files)."
+	"Use the view_file MCP tool instead (or view_bionic_skeleton / view_bionic_method for Ruby files). " +
+	"For part of a file, as with head, tail or sed -n, pass view_file offset and limit."
 
 // readingVerbs are Bash commands whose primary purpose is to emit file
 // contents. Any command starting with one of these is a candidate for

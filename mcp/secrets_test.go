@@ -169,3 +169,67 @@ func TestEventLog_NeverRecordsTheKey(t *testing.T) {
 		t.Errorf("the event log holds the key:\n%s", log)
 	}
 }
+
+// A range or a capped read returns file text by a different path than a
+// whole read, so both are held to the same refusal and redaction.
+func TestViewFile_RangedAndCappedReadsKeepSecretsOut(t *testing.T) {
+	root := keyedProject(t)
+
+	// A log over the view cap, with the key on its last line: the capped
+	// read shows the tail, so the key is inside what comes back.
+	logPath := filepath.Join(root, "log/development.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Repeat(strings.Repeat("x", 99)+"\n", 1000) + "booted with " + fakeMasterKey + "\n"
+	if err := os.WriteFile(logPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := []map[string]interface{}{
+		{"path": logPath},
+		{"path": logPath, "offset": 1001, "limit": 1},
+		{"path": filepath.Join(root, "tmp/copied_key.txt"), "offset": 1},
+		{"path": filepath.Join(root, "app/models/user.rb"), "offset": 2, "limit": 1},
+	}
+	for _, args := range calls {
+		out := callTool(t, root, "view_file", args)
+		if strings.Contains(out, fakeMasterKey) {
+			t.Errorf("view_file %v returned the key:\n%s", args, out)
+		}
+		if !strings.Contains(out, secrets.Redacted) {
+			t.Errorf("view_file %v should return the line with the value redacted:\n%s", args, out)
+		}
+	}
+
+	for _, rel := range []string{"config/master.key", "app/notes.txt"} {
+		out := callTool(t, root, "view_file", map[string]interface{}{"path": filepath.Join(root, rel), "offset": 1, "limit": 5})
+		if !strings.Contains(out, "Refused") || strings.Contains(out, fakeMasterKey) {
+			t.Errorf("a ranged read of %s was not refused:\n%s", rel, out)
+		}
+	}
+}
+
+// A line over the cap by itself is cut mid-line. A key straddling the cut
+// must not come back as a prefix the value redactor no longer recognises.
+func TestViewFile_CutLineNeverHoldsPartOfTheKey(t *testing.T) {
+	root := keyedProject(t)
+
+	path := filepath.Join(root, "public/bundle.txt")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []int{39880, 39900, 39910, 39920, 39930} {
+		line := strings.Repeat("a", at) + fakeMasterKey + strings.Repeat("b", 60000)
+		if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := callTool(t, root, "view_file", map[string]interface{}{"path": path})
+		if !strings.Contains(out, "cut at the") {
+			t.Fatalf("the line should have been cut:\n%s", out[len(out)-300:])
+		}
+		if strings.Contains(out, fakeMasterKey[:8]) {
+			t.Errorf("key at %d: the cut line holds part of the key", at)
+		}
+	}
+}

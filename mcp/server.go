@@ -103,7 +103,7 @@ const serverInstructions = "RTS keeps an index of this codebase and feature maps
 	"Before exploring a feature, reading around, or sending an Explore agent, call touchpoints with the feature's name " +
 	"or a word or two about the task (e.g. 'capsule', 'pdf sizing'): if it is mapped, you get its files, how they connect " +
 	"and what earlier sessions found in one call; if not, it says so. project_map gives the whole-project overview. " +
-	"Read files with view_file, outline a big one with view_bionic_skeleton, pull out one method with view_bionic_method, " +
+	"Read files with view_file (offset/limit for part of a big file), outline a big one with view_bionic_skeleton, pull out one method with view_bionic_method, " +
 	"search with search_text and find a definition with find_symbol, in place of Read, cat, grep or sed. " +
 	"When you have explored something no map covers, save it with record_feature so the next session can skip the exploring."
 
@@ -158,13 +158,21 @@ func handleToolsList(id json.RawMessage) {
 
 	fileTool := Tool{
 		Name:        "view_file",
-		Description: "Read any project file. This is the canonical file-access tool — use this instead of the native Read tool or `cat`/`sed`/`head`/`tail` in Bash. Automatically returns a skeleton for large Ruby, TypeScript and JavaScript files (>=100 lines) and full content for everything else (small Ruby files, Markdown, JSON, ERB, YAML, JS/CSS, config files, etc.). For extracting specific method or function bodies from a skeleton, follow up with view_bionic_method.",
+		Description: "Read any project file. This is the canonical file-access tool — use this instead of the native Read tool or `cat`/`sed`/`head`/`tail` in Bash. Automatically returns a skeleton for large Ruby, TypeScript and JavaScript files (>=100 lines) and full content for everything else (small Ruby files, Markdown, JSON, ERB, YAML, JS/CSS, config files, etc.). A file over 2000 lines or 40000 chars comes back as its first lines (a .log as its last lines) with a header saying how to read on. Pass offset/limit to read a line range, like head/tail/sed -n. For extracting specific method or function bodies from a skeleton, follow up with view_bionic_method.",
 		InputSchema: InputSchema{
 			Type: "object",
 			Properties: map[string]Property{
 				"path": {
 					Type:        "string",
 					Description: "The relative workspace path to the file.",
+				},
+				"offset": {
+					Type:        "integer",
+					Description: "Optional. 1-based line to start at. Returns raw numbered lines for any file kind, skeleton or not.",
+				},
+				"limit": {
+					Type:        "integer",
+					Description: "Optional. Most lines to return (default 2000). Output also stops at 40000 chars.",
 				},
 			},
 			Required: []string{"path"},
@@ -530,18 +538,32 @@ func handleToolsCall(rawRequest []byte, id json.RawMessage, root string, session
 		})
 
 	case "view_file":
+		rng, err := viewRangeArgs(callReq.Params.Arguments)
+		if err != nil {
+			sendError(id, err.Error())
+			return
+		}
+
+		// Redacted before cutting as well as on the way out: the cap can cut
+		// a long line mid-key, and writeLine only recognises a whole value.
 		var buf bytes.Buffer
-		if err := tool.ViewFile(filePath, bytes.NewReader(data), &buf); err != nil { // ← NEW: bytes.NewReader
+		info, err := tool.ViewFileRange(filePath, strings.NewReader(redactor.Redact(string(data))), &buf, rng)
+		if err != nil {
 			sendError(id, fmt.Sprintf("Error reading file: %v", err))
 			return
 		}
 		resultText = buf.String()
 
+		// NaiveChars stays the whole file, so a capped or ranged read shows
+		// what it saved over reading the file whole.
 		logger.Log(Event{
 			Tool:          "view_file",
 			Path:          filePath,
 			ResponseChars: len(resultText),
 			NaiveChars:    len(data),
+			Offset:        rng.Offset,
+			Limit:         rng.Limit,
+			Capped:        info.Capped,
 		})
 
 	default:
@@ -631,6 +653,29 @@ func stringArg(args map[string]json.RawMessage, key string) (string, error) {
 		return "", fmt.Errorf("argument %q must be a string: %v", key, err)
 	}
 	return s, nil
+}
+
+// viewRangeArgs reads view_file's optional offset and limit. Either one, when
+// given, must be at least 1.
+func viewRangeArgs(args map[string]json.RawMessage) (tool.ViewRange, error) {
+	var rng tool.ViewRange
+	for _, arg := range []struct {
+		key string
+		dst *int
+	}{{"offset", &rng.Offset}, {"limit", &rng.Limit}} {
+		if _, ok := args[arg.key]; !ok {
+			continue
+		}
+		n, err := intArg(args, arg.key)
+		if err != nil {
+			return rng, err
+		}
+		if n < 1 {
+			return rng, fmt.Errorf("argument %q must be 1 or more, got %d", arg.key, n)
+		}
+		*arg.dst = n
+	}
+	return rng, nil
 }
 
 // stringArrayArg pulls a required []string argument out of the arguments map.

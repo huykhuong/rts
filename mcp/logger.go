@@ -26,6 +26,12 @@ type Event struct {
 	ResponseChars int    `json:"response_chars"`        // size of what we returned
 	NaiveChars    int    `json:"naive_chars,omitempty"` // size of the full-file alternative
 	SavedChars    int    `json:"saved_chars,omitempty"` // NaiveChars - ResponseChars, when applicable
+
+	// view_file only: the line range asked for, and whether the output was
+	// cut short by the view cap (tool.ViewLineCap / tool.ViewCharCap).
+	Offset int  `json:"offset,omitempty"`
+	Limit  int  `json:"limit,omitempty"`
+	Capped bool `json:"capped,omitempty"`
 }
 
 // EventLogger writes JSONL events to ~/.rts/events.jsonl. It's safe for
