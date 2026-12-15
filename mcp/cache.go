@@ -56,6 +56,9 @@ type IndexCache struct {
 	projectRoot	string
 	loaded	*index.IndexFile
 	loadedMtime	time.Time
+
+	fp	*index.Fingerprints
+	fpMtime	time.Time
 }
 
 func NewIndexCache(projectRoot string) *IndexCache{
@@ -87,4 +90,29 @@ func (c *IndexCache) Get() (*index.IndexFile, error) {
 	c.loaded = idx
 	c.loadedMtime = info.ModTime()
 	return idx, nil
+}
+
+// Fingerprints returns the content hashes the main index was built from,
+// reloaded only when fingerprints.json changes. find_symbol checks a
+// worktree session's hits against them on every lookup, and on steroidd the
+// file is some 760 KB of JSON, too much to parse each time.
+func (c *IndexCache) Fingerprints() (*index.Fingerprints, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	info, err := os.Stat(filepath.Join(c.projectRoot, ".rts", "fingerprints.json"))
+	if err != nil {
+		return nil, err
+	}
+	if c.fp != nil && c.fpMtime.Equal(info.ModTime()) {
+		return c.fp, nil
+	}
+
+	fp, err := index.LoadFingerprints(c.projectRoot)
+	if err != nil {
+		return nil, err
+	}
+	c.fp = fp
+	c.fpMtime = info.ModTime()
+	return fp, nil
 }

@@ -752,13 +752,20 @@ func handleFindSymbol(args map[string]json.RawMessage, id json.RawMessage, root 
 	// worktree is indexed the way record_feature resolves branch-only names,
 	// and that index is kept until the worktree's code moves.
 	var source, fromBranch string
+	var marked map[int]bool
 	if len(result.Symbols) == 0 {
 		if wt, found, ok := findInCheckout(root, name); ok {
 			idx, result, source = wt, found, "worktree"
 			fromBranch = fmt.Sprintf("# Found in this worktree's branch%s; the main checkout does not have it yet.\n", branchLabel(checkoutRoot))
 		}
+	} else if c, ok := correctForCheckout(root, name, result, indexCache); ok {
+		// A hit is answered from the main index, which describes the main
+		// checkout's code. Where this session's branch has changed a file the
+		// hit is in, that file's part of the answer comes from the branch,
+		// and the answer is logged with the same "worktree" source.
+		idx, result, marked, source, fromBranch = c.idx, c.result, c.marked, "worktree", c.note
 	}
-	resultText := refreshed + fromBranch + formatSymbolMatches(name, result.Symbols, result.MatchKind, idx)
+	resultText := refreshed + fromBranch + formatMarkedSymbolMatches(name, result.Symbols, result.MatchKind, idx, marked)
 
 	logger.Log(Event{
 		Tool:          "find_symbol",
@@ -780,6 +787,10 @@ func handleFindSymbol(args map[string]json.RawMessage, id json.RawMessage, root 
 	writeLine(string(out))
 }
 
+// checkoutIndex is index.CheckoutIndex, held in a variable so tests can see
+// whether a lookup built or consulted the worktree's index at all.
+var checkoutIndex = index.CheckoutIndex
+
 // findInCheckout looks name up in the session's own checkout when that is a
 // worktree rather than the main checkout. ok is false for a main-checkout
 // session, when the worktree cannot be indexed, and when it has no such name.
@@ -787,12 +798,138 @@ func findInCheckout(root, name string) (*index.IndexFile, index.FindResult, bool
 	if checkoutRoot == "" || filepath.Clean(checkoutRoot) == filepath.Clean(root) {
 		return nil, index.FindResult{}, false
 	}
-	idx, err := index.CheckoutIndex(checkoutRoot)
+	idx, err := checkoutIndex(checkoutRoot)
 	if err != nil {
 		return nil, index.FindResult{}, false
 	}
 	found := index.Find(idx, name)
 	return idx, found, len(found.Symbols) > 0
+}
+
+// branchAnswer is a worktree session's main-index answer redone against its
+// own branch: the symbols to show, which of them came from the branch's
+// index (by position), and a note saying so.
+type branchAnswer struct {
+	idx    *index.IndexFile
+	result index.FindResult
+	marked map[int]bool
+	note   string
+}
+
+// correctForCheckout checks main-index hits against the session's own
+// worktree. Each file a hit is in is compared with the bytes the main index
+// was built from; only when one differs (edited, renamed or deleted on the
+// branch) is the worktree's index consulted, so the usual lookup costs a
+// read and a hash of each hit's file and nothing more. Identical files keep
+// the main index's lines; differing ones, and files where only the branch
+// defines the name, are answered from the worktree's index.
+//
+// ok is false for a main-checkout session, when the main index has no
+// fingerprints to compare with, when every file is identical, when the
+// worktree cannot be indexed, and when the branch's answer turns out the
+// same as the main index's.
+func correctForCheckout(root, name string, main index.FindResult, indexCache *IndexCache) (branchAnswer, bool) {
+	if checkoutRoot == "" || filepath.Clean(checkoutRoot) == filepath.Clean(root) {
+		return branchAnswer{}, false
+	}
+	fp, err := indexCache.Fingerprints()
+	if err != nil {
+		return branchAnswer{}, false
+	}
+
+	differs := map[string]bool{}
+	var differing []string
+	for _, sym := range main.Symbols {
+		if _, seen := differs[sym.Path]; seen {
+			continue
+		}
+		d := fp.Differs(checkoutRoot, sym.Path)
+		differs[sym.Path] = d
+		if d {
+			differing = append(differing, sym.Path)
+		}
+	}
+	if len(differing) == 0 {
+		return branchAnswer{}, false
+	}
+
+	wtIdx, err := checkoutIndex(checkoutRoot)
+	if err != nil {
+		return branchAnswer{}, false
+	}
+	wt := index.Find(wtIdx, name)
+
+	// An identical file holds the same definitions in both indexes, so when
+	// the two lookups matched at the same tier the main index's lines for
+	// identical files stand and the branch supplies the rest. Matching at
+	// different tiers means no identical file held a match at the main
+	// index's tier, and the branch's answer is the whole answer.
+	var symbols []index.Symbol
+	kind := wt.MatchKind
+	if wt.MatchKind == main.MatchKind {
+		kept := map[string]bool{}
+		for _, sym := range main.Symbols {
+			if !differs[sym.Path] {
+				symbols = append(symbols, sym)
+				kept[sym.Path] = true
+			}
+		}
+		for _, sym := range wt.Symbols {
+			if !kept[sym.Path] {
+				symbols = append(symbols, sym)
+			}
+		}
+	} else {
+		symbols = append(symbols, wt.Symbols...)
+	}
+	sort.SliceStable(symbols, func(i, j int) bool {
+		if symbols[i].Path != symbols[j].Path {
+			return symbols[i].Path < symbols[j].Path
+		}
+		return symbols[i].Line < symbols[j].Line
+	})
+
+	inMain := make(map[index.Symbol]bool, len(main.Symbols))
+	for _, sym := range main.Symbols {
+		inMain[sym] = true
+	}
+	inAnswer := make(map[index.Symbol]bool, len(symbols))
+	marked := map[int]bool{}
+	for i, sym := range symbols {
+		inAnswer[sym] = true
+		if !inMain[sym] {
+			marked[i] = true
+		}
+	}
+	dropped := 0
+	for _, sym := range main.Symbols {
+		if !inAnswer[sym] {
+			dropped++
+		}
+	}
+	if len(marked) == 0 && dropped == 0 {
+		return branchAnswer{}, false
+	}
+
+	branch := branchLabel(checkoutRoot)
+	var note strings.Builder
+	if len(symbols) == 0 {
+		fmt.Fprintf(&note, "# This worktree's branch%s has no %q; the main checkout has it in %s, which the branch changed or removed.\n", branch, name, strings.Join(differing, ", "))
+	} else {
+		if len(marked) > 0 {
+			fmt.Fprintf(&note, "# Lines marked (branch) are from this worktree's branch%s, where the file differs from the main checkout.\n", branch)
+		}
+		if dropped > 0 {
+			fmt.Fprintf(&note, "# Left out %d definition(s) the main checkout has and this worktree's branch%s does not.\n", dropped, branch)
+		}
+	}
+
+	return branchAnswer{
+		idx:    wtIdx,
+		result: index.FindResult{Symbols: symbols, MatchKind: kind},
+		marked: marked,
+		note:   note.String(),
+	}, true
 }
 
 // branchLabel names the branch checked out in dir for a sentence, or nothing
@@ -916,6 +1053,13 @@ func sortToolsByCalls(byTool map[string]ToolStats) []string {
 // formatSymbolMatches renders the matched symbols as human-readable text. Empty match list producrs
 // a clear not found message so Claude Code knows the lookup succeeded but returned nothing
 func formatSymbolMatches(name string, matches []index.Symbol, matchKind string, idx *index.IndexFile) string {
+	return formatMarkedSymbolMatches(name, matches, matchKind, idx, nil)
+}
+
+// formatMarkedSymbolMatches is formatSymbolMatches with the rows at the
+// positions in marked tagged "(branch)": the lines a worktree session was
+// given from its own branch rather than the main index.
+func formatMarkedSymbolMatches(name string, matches []index.Symbol, matchKind string, idx *index.IndexFile, marked map[int]bool) string {
 	if len(matches) == 0 {
 		return formatSymbolMiss(name, idx)
 	}
@@ -939,7 +1083,7 @@ func formatSymbolMatches(name string, matches []index.Symbol, matchKind string, 
 		fmt.Fprintf(&buf, "Found %d symbol(s) named %q:\n", len(matches), name)
 	}
 
-	for _, m := range matches {
+	for i, m := range matches {
 		// Render the name the way Ruby writes it, because this output gets
 		// read and copied. A nested class is Projects::Reports::Controller,
 		// never Projects::Reports.Controller — the separators were swapped
@@ -956,7 +1100,11 @@ func formatSymbolMatches(name string, matches []index.Symbol, matchKind string, 
 				qualified = m.Container + "::" + m.Name // Report::PdfRequester
 			}
 		}
-		fmt.Fprintf(&buf, "  %-13s %-40s %s:%d\n", m.Kind, qualified, m.Path, m.Line)
+		fmt.Fprintf(&buf, "  %-13s %-40s %s:%d", m.Kind, qualified, m.Path, m.Line)
+		if marked[i] {
+			buf.WriteString("  (branch)")
+		}
+		buf.WriteString("\n")
 	}
 
 	return buf.String()

@@ -26,7 +26,7 @@ type Event struct {
 	Path          string `json:"path,omitempty"`        // file the tool acted on
 	Name          string `json:"name,omitempty"`        // for find_symbol
 	Matches       int    `json:"matches,omitempty"`     // for find_symbol
-	Source        string `json:"source,omitempty"`      // find_symbol hit from outside the main index: "worktree"
+	Source        string `json:"source,omitempty"`      // find_symbol answer drawn at least partly from the session's worktree index: "worktree" (see handleFindSymbol)
 	ResponseChars int    `json:"response_chars"`        // size of what we returned
 	NaiveChars    int    `json:"naive_chars,omitempty"` // size of the full-file alternative
 	SavedChars    int    `json:"saved_chars,omitempty"` // NaiveChars - ResponseChars, when applicable
