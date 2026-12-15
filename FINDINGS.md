@@ -237,11 +237,35 @@ from the branch, names the branch, and is logged with `"source":"worktree"`
 so these hits can be counted. Hits from the main index, and sessions in the
 main checkout, are answered exactly as before.
 
-Honest limits: a name the main index does have is answered from the main
-index even when the branch has moved it, so a worktree session can be given
-a line that is off on its branch, or a file its branch renamed. And a name
-missing from both indexes now costs a worktree session the extra 80 ms
-(1 s or more on the first) before the miss comes back.
+A name the main index does have used to be answered from the main index
+even when the branch had moved it, so a worktree session could be given a
+line that is off on its branch, or a file its branch renamed. That is not
+rare: active steroidd branches differ from the main checkout in about 450
+.rb/.ts/.tsx files (dev-3551), stale ones in thousands, near-current ones
+in 0 to 44. Now each file a hit is in is hashed in the worktree and compared
+with the fingerprint the main index was built from (a missing file counts as
+different). Hits in identical files keep the main index's lines; for a file
+that differs, that part of the answer comes from the worktree's index, along
+with any further definitions the branch adds, and a name the branch removed
+comes back as a miss that says where the main checkout has it. Lines from
+the branch are marked `(branch)` under a note naming it, and the call is
+logged with `"source":"worktree"`, as fallback hits are. Main-checkout
+sessions are unchanged.
+
+Measured on steroidd from the dev-3551 worktree: a hit whose files are all
+identical costs what it did, 2.9 ms against 2.8 ms for a main-checkout
+session (one read and hash per hit file; the main fingerprints are parsed
+once, 4 ms, and kept until they change). A hit in a file the branch changed
+costs 1.6 to 1.8 s the first time, building the worktree's index, and 85 to
+95 ms after, the drift walk that confirms the kept index; `call`, whose answer
+runs to 190 KB with 76 of its lines corrected, takes 115 ms warm.
+
+Honest limits: a definition the branch adds is seen only when at least one
+of the main hits' files differs, since an all-identical hit never builds the
+worktree's index. A main index without fingerprints (written by an older
+rts) is not corrected. And a name missing from both indexes costs a worktree
+session the extra 80 ms (1 s or more on the first) before the miss comes
+back.
 
 ### What it does not do
 

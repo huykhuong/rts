@@ -179,3 +179,140 @@ func TestFindSymbol_KeepsTheWorktreeIndexUntilTheBranchMoves(t *testing.T) {
 		t.Errorf("a class added on the branch after the first lookup was not found:\n%s", text)
 	}
 }
+
+// movedOnBranch is a main checkout indexed from real files, with fingerprints,
+// and a linked worktree on branch "dev-3551-publish" that has moved, renamed,
+// deleted and added definitions against it. The session is placed in the
+// worktree, and every build or reuse of the worktree's index is counted.
+func movedOnBranch(t *testing.T) (root, wt string, built *int) {
+	t.Helper()
+
+	root = knowledgeProject(t)
+	writeInto(t, root, "app/models/report.rb", "class Report\n  def publish\n  end\nend\n")
+	writeInto(t, root, "app/models/page.rb", "class Page\n  def render\n  end\nend\n")
+	writeInto(t, root, "app/models/legacy_export.rb", "class LegacyExport\nend\n")
+	writeInto(t, root, "app/models/obsolete.rb", "class Obsolete\nend\n")
+	symbols, err := index.BuildIndex(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.Write(root, symbols); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := index.BuildFingerprints(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.WriteFingerprints(root, fp); err != nil {
+		t.Fatal(err)
+	}
+
+	wt = asLinkedWorktree(t, root)
+	writeInto(t, root, ".git/worktrees/wt/HEAD", "ref: refs/heads/dev-3551-publish\n")
+	writeInto(t, wt, "app/models/user.rb", "class User\nend\n")
+	writeInto(t, wt, "app/models/page.rb", "class Page\n  def render\n  end\nend\n")
+	writeInto(t, wt, "app/models/report.rb", "class Report\n  # Published reports are frozen.\n\n\n  def publish\n  end\nend\n")
+	writeInto(t, wt, "app/services/publisher.rb", "class Publisher\n  def publish\n  end\nend\n")
+	writeInto(t, wt, "app/models/exports/legacy_export.rb", "class LegacyExport\nend\n")
+
+	previous := checkoutRoot
+	checkoutRoot = wt
+	count := 0
+	previousIndex := checkoutIndex
+	checkoutIndex = func(dir string) (*index.IndexFile, error) {
+		count++
+		return index.CheckoutIndex(dir)
+	}
+	t.Cleanup(func() {
+		checkoutRoot = previous
+		checkoutIndex = previousIndex
+	})
+	return root, wt, &count
+}
+
+func TestFindSymbol_AMethodTheBranchMovedIsAnsweredFromTheBranch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, _, built := movedOnBranch(t)
+
+	text := resultText(t, callTool(t, root, "find_symbol", map[string]interface{}{"name": "publish"}))
+	for _, want := range []string{
+		"# Lines marked (branch) are from this worktree's branch (dev-3551-publish), where the file differs from the main checkout.",
+		`Found 2 symbol(s) named "publish":`,
+		"app/models/report.rb:5  (branch)",
+		"app/services/publisher.rb:2  (branch)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("find_symbol is missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "report.rb:2") {
+		t.Errorf("the main checkout's line was given for a method the branch moved:\n%s", text)
+	}
+	if *built != 1 {
+		t.Errorf("the worktree's index was consulted %d times, want 1", *built)
+	}
+
+	events := loggedEvents(t, home)
+	if last := events[len(events)-1]; last.Source != "worktree" || last.Matches != 2 {
+		t.Errorf("a corrected hit was not logged as coming from the worktree: %+v", last)
+	}
+}
+
+func TestFindSymbol_AFileTheBranchRenamedIsAnsweredAtItsNewPath(t *testing.T) {
+	root, _, _ := movedOnBranch(t)
+
+	text := resultText(t, callTool(t, root, "find_symbol", map[string]interface{}{"name": "LegacyExport"}))
+	if !strings.Contains(text, "app/models/exports/legacy_export.rb:1  (branch)") || strings.Contains(text, "app/models/legacy_export.rb") {
+		t.Errorf("a class whose file the branch renamed was not answered at its new path:\n%s", text)
+	}
+}
+
+func TestFindSymbol_AClassTheBranchDeletedIsAMissThatSaysSo(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, _, _ := movedOnBranch(t)
+
+	text := resultText(t, callTool(t, root, "find_symbol", map[string]interface{}{"name": "Obsolete"}))
+	if !strings.HasPrefix(text, `# This worktree's branch (dev-3551-publish) has no "Obsolete"; the main checkout has it in app/models/obsolete.rb, which the branch changed or removed.`) {
+		t.Errorf("a class the branch deleted was not reported as gone from the branch:\n%s", text)
+	}
+	if strings.Contains(text, "obsolete.rb:1") {
+		t.Errorf("a class the branch deleted was still given a line:\n%s", text)
+	}
+	events := loggedEvents(t, home)
+	if last := events[len(events)-1]; last.Source != "worktree" || last.Matches != 0 {
+		t.Errorf("a hit the branch removed was not logged as a worktree answer: %+v", last)
+	}
+}
+
+func TestFindSymbol_AnIdenticalFileKeepsTheMainAnswerWithoutIndexingTheWorktree(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, _, built := movedOnBranch(t)
+
+	text := resultText(t, callTool(t, root, "find_symbol", map[string]interface{}{"name": "render"}))
+	if !strings.HasPrefix(text, `Found 1 symbol(s) named "render":`) || !strings.Contains(text, "app/models/page.rb:2\n") || strings.Contains(text, "branch") {
+		t.Errorf("a hit in a file the branch left alone should be the main index's answer:\n%s", text)
+	}
+	if *built != 0 {
+		t.Errorf("the worktree's index was consulted for a hit in an identical file")
+	}
+	events := loggedEvents(t, home)
+	if last := events[len(events)-1]; last.Source != "" {
+		t.Errorf("an unchanged main-index hit was logged with source %q", last.Source)
+	}
+}
+
+func TestFindSymbol_AMainCheckoutSessionIsNotCorrected(t *testing.T) {
+	root, _, built := movedOnBranch(t)
+	checkoutRoot = root
+
+	text := resultText(t, callTool(t, root, "find_symbol", map[string]interface{}{"name": "publish"}))
+	if !strings.HasPrefix(text, `Found 1 symbol(s) named "publish":`) || !strings.Contains(text, "app/models/report.rb:2\n") || strings.Contains(text, "branch") {
+		t.Errorf("a main-checkout session should be answered from the main index alone:\n%s", text)
+	}
+	if *built != 0 {
+		t.Errorf("a main-checkout session consulted a worktree's index")
+	}
+}

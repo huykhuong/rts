@@ -328,3 +328,21 @@ func DriftSince(projectRoot string, fp *Fingerprints) (Drift, error) {
 func Fingerprint(data []byte) string {
 	return fingerprint(data)
 }
+
+// Differs reports whether the file at rel under dir no longer holds the bytes
+// fp recorded for it: edited, deleted or renamed away, or never recorded at
+// all. find_symbol asks it of a worktree's copy of each file the main index
+// answered from, to tell whether the main index's lines hold on the branch.
+// Only the named file is read, so asking about a handful of hits costs a
+// handful of reads, not a walk.
+func (fp *Fingerprints) Differs(dir, rel string) bool {
+	want, ok := fp.Files[rel]
+	if !ok {
+		return true
+	}
+	data, err := os.ReadFile(filepath.Join(dir, rel))
+	if err != nil {
+		return true
+	}
+	return fingerprint(data) != want
+}
