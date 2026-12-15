@@ -250,16 +250,21 @@ func LoadFingerprints(projectRoot string) (*Fingerprints, error) {
 // check this exists to replace, which would reintroduce the false positives
 // on exactly the installs that have not re-indexed yet.
 func CheckDrift(projectRoot string) (Drift, error) {
-	var drift Drift
-
 	fp, err := LoadFingerprints(projectRoot)
 	if err != nil {
-		return drift, err
+		return Drift{}, err
 	}
+	return DriftSince(projectRoot, fp)
+}
 
+// DriftSince compares the code under projectRoot against fingerprints taken
+// earlier, wherever they are kept — on disk beside the index for CheckDrift,
+// in memory for CheckoutIndex.
+func DriftSince(projectRoot string, fp *Fingerprints) (Drift, error) {
+	var drift Drift
 	seen := make(map[string]bool, len(fp.Files))
 
-	err = filepath.WalkDir(projectRoot, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(projectRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}

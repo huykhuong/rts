@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -235,5 +236,72 @@ func TestFormatMethodResults_SuggestsPerMissingName(t *testing.T) {
 	// Each miss gets its own suggestion line.
 	if strings.Count(out, "did you mean") != 2 {
 		t.Errorf("expected one suggestion line per miss, got:\n%s", out)
+	}
+}
+
+func TestViewFile_RangeArguments(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	path := filepath.Join(root, "notes.md")
+	if err := os.WriteFile(path, []byte("one\ntwo\nthree\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		args map[string]interface{}
+		want string
+	}{
+		{map[string]interface{}{"path": path, "offset": 2, "limit": 1}, `2\ttwo`},
+		{map[string]interface{}{"path": path, "offset": 4}, "offset 4 is past the end"},
+		{map[string]interface{}{"path": path, "offset": 0}, `\"offset\" must be 1 or more`},
+		{map[string]interface{}{"path": path, "limit": -3}, `\"limit\" must be 1 or more`},
+		{map[string]interface{}{"path": path, "limit": "ten"}, `\"limit\" must be an integer`},
+	}
+	for _, c := range cases {
+		out := callTool(t, root, "view_file", c.args)
+		if !strings.Contains(out, c.want) {
+			t.Errorf("view_file %v: want %q in:\n%s", c.args, c.want, out)
+		}
+	}
+}
+
+// A capped read logs the whole file as its naive size, so its saving shows
+// in get_stats, and records the range and whether the cap applied.
+func TestViewFile_LogsRangeAndCap(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RTS_LOG", "")
+	path := filepath.Join(root, "big.md")
+	body := strings.Repeat(strings.Repeat("y", 199)+"\n", 1000)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	callTool(t, root, "view_file", map[string]interface{}{"path": path})
+	callTool(t, root, "view_file", map[string]interface{}{"path": path, "offset": 10, "limit": 5})
+
+	home, _ := os.UserHomeDir()
+	raw, err := os.ReadFile(filepath.Join(home, ".rts", "events.jsonl"))
+	if err != nil {
+		t.Fatalf("read event log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("want 2 events, got %d:\n%s", len(lines), raw)
+	}
+
+	var capped, ranged Event
+	if err := json.Unmarshal([]byte(lines[0]), &capped); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &ranged); err != nil {
+		t.Fatal(err)
+	}
+
+	if !capped.Capped || capped.NaiveChars != len(body) || capped.SavedChars <= 0 {
+		t.Errorf("capped read logged %+v; want capped, naive %d and a positive saving", capped, len(body))
+	}
+	if ranged.Offset != 10 || ranged.Limit != 5 || ranged.Capped || ranged.NaiveChars != len(body) {
+		t.Errorf("ranged read logged %+v", ranged)
 	}
 }

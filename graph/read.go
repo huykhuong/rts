@@ -161,10 +161,27 @@ func changedMembers(projectRoot, checkout string, members []Member) map[string]b
 
 // Touchpoints answers a feature name or a class name with readable text.
 //
-// A feature name returns that feature's map. A class or path returns every
-// feature it belongs to, then what it connects to within depth steps across
-// all maps — the "what else touches this" answer no single map holds.
+// A feature name returns that feature's map, then the few maps that share
+// the most telling code with it. A class or path returns every feature it
+// belongs to, then what it connects to within depth steps across all maps —
+// the "what else touches this" answer no single map holds.
 func Touchpoints(db *sql.DB, projectRoot, checkout string, idx *index.IndexFile, query string, depth int) (string, error) {
+	text, _, err := TouchpointsShowing(db, projectRoot, checkout, idx, query, depth)
+	return text, err
+}
+
+// Shown is what a touchpoints answer pointed the session at: the map it
+// opened, by its stored name, and the maps named in its "Related maps"
+// section. Both are empty when the answer was not a map.
+type Shown struct {
+	Map     string
+	Related []string
+}
+
+// TouchpointsShowing is Touchpoints that also returns what the answer
+// showed, so the caller can log which pointers a session was handed without
+// parsing the text.
+func TouchpointsShowing(db *sql.DB, projectRoot, checkout string, idx *index.IndexFile, query string, depth int) (string, Shown, error) {
 	query = strings.TrimSpace(query)
 	if depth < 1 {
 		depth = 1
@@ -178,14 +195,23 @@ func Touchpoints(db *sql.DB, projectRoot, checkout string, idx *index.IndexFile,
 	if err == nil {
 		f, err := load(db, id)
 		if err != nil {
-			return "", err
+			return "", Shown{}, err
+		}
+		related, err := relatedMaps(db, id)
+		if err != nil {
+			return "", Shown{}, err
 		}
 		var buf strings.Builder
 		renderFeature(&buf, projectRoot, checkout, f)
-		return buf.String(), nil
+		renderRelated(&buf, related)
+		shown := Shown{Map: f.Name}
+		for _, r := range related {
+			shown.Related = append(shown.Related, r.Name)
+		}
+		return buf.String(), shown, nil
 	}
 	if err != sql.ErrNoRows {
-		return "", err
+		return "", Shown{}, err
 	}
 
 	// Only the main index is consulted for a class name here. Resolving a
@@ -199,15 +225,16 @@ func Touchpoints(db *sql.DB, projectRoot, checkout string, idx *index.IndexFile,
 
 	features, err := featuresTouching(db, ref)
 	if err != nil {
-		return "", err
+		return "", Shown{}, err
 	}
 	neighbours, err := neighbourhood(db, ref, depth)
 	if err != nil {
-		return "", err
+		return "", Shown{}, err
 	}
 
 	if len(features) == 0 && len(neighbours) == 0 {
-		return searchText(db, query)
+		text, err := searchText(db, query)
+		return text, Shown{}, err
 	}
 
 	var buf strings.Builder
@@ -222,7 +249,7 @@ func Touchpoints(db *sql.DB, projectRoot, checkout string, idx *index.IndexFile,
 		}
 	}
 	buf.WriteString("\nCall touchpoints with a feature name above for its full map.\n")
-	return buf.String(), nil
+	return buf.String(), Shown{}, nil
 }
 
 func featuresTouching(db *sql.DB, ref string) ([]string, error) {

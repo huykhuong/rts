@@ -155,16 +155,18 @@ func handleTouchpoints(args map[string]json.RawMessage, id json.RawMessage, root
 	// a feature name still answers.
 	idx, _ := indexCache.Get()
 
-	text, err := graph.Touchpoints(db, root, checkoutRoot, idx, name, depth)
+	text, shown, err := graph.TouchpointsShowing(db, root, checkoutRoot, idx, name, depth)
 	if err != nil {
 		sendError(id, fmt.Sprintf("Could not read the graph: %v", err))
 		return
 	}
 
 	logger.Log(Event{
-		Tool:          "touchpoints",
-		Name:          name,
-		ResponseChars: len(text),
+		Tool:            "touchpoints",
+		Name:            name,
+		ResponseChars:   len(text),
+		RelatedShown:    shown.Related,
+		FollowedRelated: logger.followTouchpoints(name, shown),
 	})
 
 	sendText(id, text)

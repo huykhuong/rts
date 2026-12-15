@@ -198,7 +198,8 @@ func Resolve(projectRoot, checkout string, idx *index.IndexFile, f *Feature) []s
 // resolver resolves refs against the main checkout's index and, failing
 // that, the session's own checkout, then the project's other worktrees.
 // Each extra checkout is indexed at most once per write, and only when a
-// name is missing from every index before it.
+// name is missing from every index before it; index.CheckoutIndex keeps
+// that index between writes until the checkout's code moves.
 //
 // The other worktrees matter for a dispatcher: a session that runs in the
 // main checkout and hands work to workers in worktrees is the one that
@@ -291,13 +292,12 @@ func (r *resolver) indexOf(dir string) *index.IndexFile {
 	if r.indexes == nil {
 		r.indexes = map[string]*index.IndexFile{}
 	}
-	symbols, err := index.BuildIndex(dir)
+	idx, err := index.CheckoutIndex(dir)
 	if err != nil {
-		r.indexes[dir] = nil
-		return nil
+		idx = nil
 	}
-	r.indexes[dir] = &index.IndexFile{Symbols: symbols}
-	return r.indexes[dir]
+	r.indexes[dir] = idx
+	return idx
 }
 
 // remember notes that a path exists only in another worktree, so its

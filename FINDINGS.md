@@ -34,6 +34,10 @@ representations instead:
 - **Directory listing** — `list_directory` gives a depth-bounded tree with
   per-file line counts, so the next tool choice (skeleton vs. full read) is
   informed.
+- **Capped and ranged reads** — `view_file` returns a file over 2,000 lines or
+  40,000 chars as its first lines (a `.log` as its last lines) under a header
+  that says how to read on, and takes `offset`/`limit` for any line range. See
+  *Big files used to come back whole* below.
 
 Everything else Claude Code does is untouched.
 
@@ -214,9 +218,30 @@ side effect, rather than siloed one store per checkout.
 directly rather than running `git rev-parse` — the MCP server is launched
 with an empty environment (`env: {}`), so `git` is not on its PATH there.
 
-Honest limit: a symbol added only on a worktree's own branch is not in the
-main index until that code reaches the main checkout, so `find_symbol` misses
-it there in the meantime.
+A symbol added only on a worktree's own branch is not in the main index
+until that code reaches the main checkout, and `find_symbol` used to miss it
+there in the meantime. The log showed what that cost: since 2026-11-01, 35
+distinct names missed in steroidd, and 9 of them are in the index today.
+`ChartLegendRow` missed on 2026-11-19 and its file first reached `dev` on
+2026-11-23; `AddMeetingScreenshot` missed 14 minutes before it merged.
+
+A miss now goes on to the session's own worktree, after the drift check and
+reindex of the main checkout. The worktree is indexed in memory, the way
+`record_feature` already resolved branch-only names, and never written, so
+no `.rts` appears in it (`index.CheckoutIndex`, now shared by both). The
+index is kept for the session with the fingerprints taken when it was built,
+and rebuilt only when they show the worktree's code has moved. On a steroidd
+worktree (89,692 symbols) the first lookup costs 1.0 to 1.8 s and later ones
+80 ms, the drift walk, plus about 13 MB held in memory. A hit says it comes
+from the branch, names the branch, and is logged with `"source":"worktree"`
+so these hits can be counted. Hits from the main index, and sessions in the
+main checkout, are answered exactly as before.
+
+Honest limits: a name the main index does have is answered from the main
+index even when the branch has moved it, so a worktree session can be given
+a line that is off on its branch, or a file its branch renamed. And a name
+missing from both indexes now costs a worktree session the extra 80 ms
+(1 s or more on the first) before the miss comes back.
 
 ### What it does not do
 
@@ -596,6 +621,53 @@ is removed unmerged. "Changed since" is judged against the reader's own
 checkout, so the session that wrote a map sees its branch's files as
 unchanged, and a session on `dev` sees them marked.
 
+### A map names the maps it shares code with
+
+Maps were islands. steroidd's graph on 2026-12-14 held 147 maps and 2,512
+members; 233 pairs of maps shared three or more members, yet only 3 of its
+1,426 edges pointed at a ref held only by another map, and opening a map
+never mentioned any other. A session reading "integration landscape board"
+had no way to learn that "integration landscape content board" covers the
+other half of the same code.
+
+An opened map now ends with up to three related maps, each with the members
+that link them:
+
+```
+Related maps (they share code with this one; call touchpoints with a name to open it):
+  integration landscape content board: Project::Systems::Logos, app/assets/images/visualizations/integration_landscape.html, +2
+  html board template registries: app/prompts/flows/reports/html_visual/_flow.yml, test/services/html_audit_test.rb, +2
+  html board templates: BoardAudit, test/services/html_audit_test.rb, +2
+```
+
+It is worked out when the map is read, from the members table; nothing new
+is stored. A member in 8 or more maps (`ContentElement::Template` is in 28)
+is ignored, a pair needs two shared members left after that, and each shared
+member counts 1/(n-1) for the n maps holding it, so two members only this
+pair holds outrank three that half the board maps hold. 117 of the 147 maps
+get at least one line (2.3 on average); the other 30 read exactly as before.
+All 147 take 0.16 s together.
+
+This only helps a session that opens a map. Nothing tells a session that is
+not reading maps, and the class-name answer ("Part of: …") is unchanged: it
+already lists every map holding that class. The ranking was judged by
+reading a handful of real maps, not measured against sessions.
+
+To measure it, a `touchpoints` event in `~/.rts/events.jsonl` that opened a
+map with related maps carries `related_shown`, the names listed. A later
+`touchpoints` call in the same session that asks for one of those names
+(matched as features are, ignoring case) carries `followed_related`, the map
+that listed it. Only the first ask after a name is shown counts, and a map the
+session had already asked for before it was listed does not. The session is
+the server process (one per Claude Code session, subagents included), so the
+tracking lives in memory and is gone when the session ends. The answer the
+session sees is unchanged. To count maps opened that showed related maps,
+the names shown and how many were followed:
+
+```
+jq -s '[.[] | select(.tool == "touchpoints")] | {maps_with_related: map(select(.related_shown)) | length, related_shown: (map(.related_shown // [] | length) | add // 0), followed: map(select(.followed_related)) | length}' ~/.rts/events.jsonl
+```
+
 ### What it does not do yet
 
 - **No edges are read off the code.** Every edge is a session's claim, checked
@@ -605,6 +677,41 @@ unchanged, and a session on `dev` sees them marked.
 ---
 
 ## Known limitations
+
+### Big files used to come back whole
+
+Until December 2026 `view_file` skeletonized only Ruby, TypeScript and
+JavaScript files; every other file came back whole, with no cap, and the Bash
+hook blocks `head`/`tail`/`sed -n`, so a session had no way to read part of
+one. In the event log from 2026-10-15 on, 167 `view_file` reads of files over
+20k chars returned 18.1M chars: 53% of all `view_file` output. Most were `.log`
+and `.md`; the worst single read was a 5.1M-char `tmp/proofread/dev.log`.
+`get_stats` showed none of it, because a passthrough read counts as saving
+nothing.
+
+Now a whole-file read over 2,000 lines (native Read's default) or 40,000 chars
+(about 10k tokens) returns what fits from the start, or from the end for a
+`.log`, under a header giving the file's size, the lines shown and the
+`offset`/`limit` to ask for next. Lines carry their real numbers. A file within
+both caps comes back byte for byte as before. The char cap sits above the 99th
+percentile of `view_file` responses in the same log (about 27.5k chars), so
+ordinary reads never meet it: 25 of 5,147 reads went over it, and they carried
+14.5M chars beyond the cap. That is what the cap would have removed from those
+reads, not a measured session saving: a session that needs more of a file now
+asks for it in further calls. The event log keeps `naive_chars` at the whole
+file's size and adds `offset`, `limit` and `capped`, so capped reads now show
+their saving in `get_stats`.
+
+What it does not do:
+
+- A range is cut at 40,000 chars too, even when `limit` asked for more lines;
+  the header names the offset to continue from.
+- A single line over 40,000 chars (minified code, a log line holding a JSON
+  dump) is cut, and the rest of that line cannot be read through `view_file`.
+- Only the `.log` extension reads from the end. A rotated `production.log.1`
+  or a log with another extension reads from the start.
+- Skeleton output is not capped. It has not been a problem in the log, but a
+  very large Ruby or TypeScript file could still produce a large skeleton.
 
 ### Small files carry a small net cost
 

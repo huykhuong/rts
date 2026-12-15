@@ -77,9 +77,15 @@ func classify(path string) fileKind {
 // basename) and for the header text. The actual file bytes come from r.
 // This mirrors how Process is structured: the caller opens the file and
 // hands us the reader, keeping ViewFile easy to test with strings.Reader.
+//
+// A file over ViewLineCap or ViewCharCap is cut down; see ViewFileRange.
 func ViewFile(path string, r io.Reader, w io.Writer) error {
-	kind := classify(path)
+	_, err := ViewFileRange(path, r, w, ViewRange{})
+	return err
+}
 
+// viewWhole is ViewFile for a file within the caps.
+func viewWhole(path string, kind fileKind, r io.Reader, w io.Writer) error {
 	switch kind {
 	case kindRuby:
 		// Ruby files will just use the existing logics.

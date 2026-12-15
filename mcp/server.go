@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -103,7 +104,7 @@ const serverInstructions = "RTS keeps an index of this codebase and feature maps
 	"Before exploring a feature, reading around, or sending an Explore agent, call touchpoints with the feature's name " +
 	"or a word or two about the task (e.g. 'capsule', 'pdf sizing'): if it is mapped, you get its files, how they connect " +
 	"and what earlier sessions found in one call; if not, it says so. project_map gives the whole-project overview. " +
-	"Read files with view_file, outline a big one with view_bionic_skeleton, pull out one method with view_bionic_method, " +
+	"Read files with view_file (offset/limit for part of a big file), outline a big one with view_bionic_skeleton, pull out one method with view_bionic_method, " +
 	"search with search_text and find a definition with find_symbol, in place of Read, cat, grep or sed. " +
 	"When you have explored something no map covers, save it with record_feature so the next session can skip the exploring."
 
@@ -158,13 +159,21 @@ func handleToolsList(id json.RawMessage) {
 
 	fileTool := Tool{
 		Name:        "view_file",
-		Description: "Read any project file. This is the canonical file-access tool — use this instead of the native Read tool or `cat`/`sed`/`head`/`tail` in Bash. Automatically returns a skeleton for large Ruby, TypeScript and JavaScript files (>=100 lines) and full content for everything else (small Ruby files, Markdown, JSON, ERB, YAML, JS/CSS, config files, etc.). For extracting specific method or function bodies from a skeleton, follow up with view_bionic_method.",
+		Description: "Read any project file. This is the canonical file-access tool — use this instead of the native Read tool or `cat`/`sed`/`head`/`tail` in Bash. Automatically returns a skeleton for large Ruby, TypeScript and JavaScript files (>=100 lines) and full content for everything else (small Ruby files, Markdown, JSON, ERB, YAML, JS/CSS, config files, etc.). A file over 2000 lines or 40000 chars comes back as its first lines (a .log as its last lines) with a header saying how to read on. Pass offset/limit to read a line range, like head/tail/sed -n. For extracting specific method or function bodies from a skeleton, follow up with view_bionic_method.",
 		InputSchema: InputSchema{
 			Type: "object",
 			Properties: map[string]Property{
 				"path": {
 					Type:        "string",
 					Description: "The relative workspace path to the file.",
+				},
+				"offset": {
+					Type:        "integer",
+					Description: "Optional. 1-based line to start at. Returns raw numbered lines for any file kind, skeleton or not.",
+				},
+				"limit": {
+					Type:        "integer",
+					Description: "Optional. Most lines to return (default 2000). Output also stops at 40000 chars.",
 				},
 			},
 			Required: []string{"path"},
@@ -530,18 +539,32 @@ func handleToolsCall(rawRequest []byte, id json.RawMessage, root string, session
 		})
 
 	case "view_file":
+		rng, err := viewRangeArgs(callReq.Params.Arguments)
+		if err != nil {
+			sendError(id, err.Error())
+			return
+		}
+
+		// Redacted before cutting as well as on the way out: the cap can cut
+		// a long line mid-key, and writeLine only recognises a whole value.
 		var buf bytes.Buffer
-		if err := tool.ViewFile(filePath, bytes.NewReader(data), &buf); err != nil { // ← NEW: bytes.NewReader
+		info, err := tool.ViewFileRange(filePath, strings.NewReader(redactor.Redact(string(data))), &buf, rng)
+		if err != nil {
 			sendError(id, fmt.Sprintf("Error reading file: %v", err))
 			return
 		}
 		resultText = buf.String()
 
+		// NaiveChars stays the whole file, so a capped or ranged read shows
+		// what it saved over reading the file whole.
 		logger.Log(Event{
 			Tool:          "view_file",
 			Path:          filePath,
 			ResponseChars: len(resultText),
 			NaiveChars:    len(data),
+			Offset:        rng.Offset,
+			Limit:         rng.Limit,
+			Capped:        info.Capped,
 		})
 
 	default:
@@ -633,6 +656,29 @@ func stringArg(args map[string]json.RawMessage, key string) (string, error) {
 	return s, nil
 }
 
+// viewRangeArgs reads view_file's optional offset and limit. Either one, when
+// given, must be at least 1.
+func viewRangeArgs(args map[string]json.RawMessage) (tool.ViewRange, error) {
+	var rng tool.ViewRange
+	for _, arg := range []struct {
+		key string
+		dst *int
+	}{{"offset", &rng.Offset}, {"limit", &rng.Limit}} {
+		if _, ok := args[arg.key]; !ok {
+			continue
+		}
+		n, err := intArg(args, arg.key)
+		if err != nil {
+			return rng, err
+		}
+		if n < 1 {
+			return rng, fmt.Errorf("argument %q must be 1 or more, got %d", arg.key, n)
+		}
+		*arg.dst = n
+	}
+	return rng, nil
+}
+
 // stringArrayArg pulls a required []string argument out of the arguments map.
 func stringArrayArg(args map[string]json.RawMessage, key string) ([]string, error) {
 	raw, ok := args[key]
@@ -701,12 +747,24 @@ func handleFindSymbol(args map[string]json.RawMessage, id json.RawMessage, root 
 			}
 		}
 	}
-	resultText := refreshed + formatSymbolMatches(name, result.Symbols, result.MatchKind, idx)
+
+	// Still a miss: the class may be one this session's branch added. Its
+	// worktree is indexed the way record_feature resolves branch-only names,
+	// and that index is kept until the worktree's code moves.
+	var source, fromBranch string
+	if len(result.Symbols) == 0 {
+		if wt, found, ok := findInCheckout(root, name); ok {
+			idx, result, source = wt, found, "worktree"
+			fromBranch = fmt.Sprintf("# Found in this worktree's branch%s; the main checkout does not have it yet.\n", branchLabel(checkoutRoot))
+		}
+	}
+	resultText := refreshed + fromBranch + formatSymbolMatches(name, result.Symbols, result.MatchKind, idx)
 
 	logger.Log(Event{
 		Tool:          "find_symbol",
 		Name:          name,
 		Matches:       len(result.Symbols),
+		Source:        source,
 		ResponseChars: len(resultText),
 	})
 
@@ -720,6 +778,30 @@ func handleFindSymbol(args map[string]json.RawMessage, id json.RawMessage, root 
 
 	out, _ := json.Marshal(resp)
 	writeLine(string(out))
+}
+
+// findInCheckout looks name up in the session's own checkout when that is a
+// worktree rather than the main checkout. ok is false for a main-checkout
+// session, when the worktree cannot be indexed, and when it has no such name.
+func findInCheckout(root, name string) (*index.IndexFile, index.FindResult, bool) {
+	if checkoutRoot == "" || filepath.Clean(checkoutRoot) == filepath.Clean(root) {
+		return nil, index.FindResult{}, false
+	}
+	idx, err := index.CheckoutIndex(checkoutRoot)
+	if err != nil {
+		return nil, index.FindResult{}, false
+	}
+	found := index.Find(idx, name)
+	return idx, found, len(found.Symbols) > 0
+}
+
+// branchLabel names the branch checked out in dir for a sentence, or nothing
+// on a detached HEAD.
+func branchLabel(dir string) string {
+	if b := index.CurrentBranch(dir); b != "" {
+		return fmt.Sprintf(" (%s)", b)
+	}
+	return ""
 }
 
 func handleGetStats(id json.RawMessage, logger *EventLogger) {

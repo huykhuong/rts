@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"rts/graph"
 )
 
 // Event type describes one RTS tool invocation.
@@ -23,9 +26,22 @@ type Event struct {
 	Path          string `json:"path,omitempty"`        // file the tool acted on
 	Name          string `json:"name,omitempty"`        // for find_symbol
 	Matches       int    `json:"matches,omitempty"`     // for find_symbol
+	Source        string `json:"source,omitempty"`      // find_symbol hit from outside the main index: "worktree"
 	ResponseChars int    `json:"response_chars"`        // size of what we returned
 	NaiveChars    int    `json:"naive_chars,omitempty"` // size of the full-file alternative
 	SavedChars    int    `json:"saved_chars,omitempty"` // NaiveChars - ResponseChars, when applicable
+
+	// view_file only: the line range asked for, and whether the output was
+	// cut short by the view cap (tool.ViewLineCap / tool.ViewCharCap).
+	Offset int  `json:"offset,omitempty"`
+	Limit  int  `json:"limit,omitempty"`
+	Capped bool `json:"capped,omitempty"`
+
+	// touchpoints only: the maps named in the answer's "Related maps"
+	// section, and, when this call asked for a map an earlier call in the
+	// same session had named as related, the map that named it.
+	RelatedShown    []string `json:"related_shown,omitempty"`
+	FollowedRelated string   `json:"followed_related,omitempty"`
 }
 
 // EventLogger writes JSONL events to ~/.rts/events.jsonl. It's safe for
@@ -37,6 +53,15 @@ type EventLogger struct {
 	disabled bool
 	session  string
 	root     string
+
+	// asked and pointedAt follow touchpoints through one session, keyed by
+	// foldName. asked holds every name the session has asked for; pointedAt
+	// holds the maps it was shown as related and has not asked for since,
+	// each with the map that showed it. Memory is enough: Serve makes one
+	// logger per server process, and Claude Code starts one stdio server
+	// process per session, so the process ends when the session does.
+	asked     map[string]bool
+	pointedAt map[string]string
 }
 
 // NewEventLogger creates a logger writing to ~/.rts/events.jsonl.
@@ -105,4 +130,49 @@ func (l *EventLogger) Log(ev Event) {
 	// The log is a plain file on disk, so it gets the same scrubbing as the
 	// MCP output: a search pattern or path is never written with a key in it.
 	_, _ = f.Write(append([]byte(redactor.Redact(string(line))), '\n'))
+}
+
+// followTouchpoints notes a touchpoints call that asked for query and was
+// answered with shown, and returns the map that showed query as related
+// earlier in this session, or "".
+//
+// Only the first ask after a map is shown counts as following it, and a map
+// the session had already asked for before it was shown is not counted when
+// it is asked for again: the pointer did not send the session there.
+func (l *EventLogger) followTouchpoints(query string, shown graph.Shown) string {
+	if l.disabled {
+		return ""
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.asked == nil {
+		l.asked = map[string]bool{}
+		l.pointedAt = map[string]string{}
+	}
+
+	key := foldName(query)
+	from := l.pointedAt[key]
+	delete(l.pointedAt, key)
+	l.asked[key] = true
+
+	for _, name := range shown.Related {
+		if k := foldName(name); !l.asked[k] {
+			l.pointedAt[k] = shown.Map
+		}
+	}
+	return from
+}
+
+// foldName is a feature name as the graph matches it: trimmed as Touchpoints
+// trims a query, and case-folded for ASCII only, as SQLite's NOCASE is.
+func foldName(name string) string {
+	b := []byte(strings.TrimSpace(name))
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
