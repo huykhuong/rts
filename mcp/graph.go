@@ -148,7 +148,7 @@ func handleTouchpoints(args map[string]json.RawMessage, id json.RawMessage, root
 	if err != nil {
 		text := "No features are mapped in this project yet.\n" +
 			"Explore it as usual, then save what you found with record_feature.\n"
-		logger.Log(Event{Tool: "touchpoints", Name: name, ResponseChars: len(text)})
+		logger.Log(Event{Tool: "touchpoints", Name: name, Answer: "unmapped", ResponseChars: len(text)})
 		sendText(id, text)
 		return
 	}
@@ -167,6 +167,7 @@ func handleTouchpoints(args map[string]json.RawMessage, id json.RawMessage, root
 	logger.Log(Event{
 		Tool:             "touchpoints",
 		Name:             name,
+		Answer:           touchpointsAnswer(text, shown),
 		ResponseChars:    len(text),
 		RelatedShown:     shown.Related,
 		FollowedRelated:  logger.followTouchpoints(name, shown),

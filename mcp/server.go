@@ -68,6 +68,8 @@ func Start(buildTime string) {
 	// Create a new session
 	sessionID := generateSessionID()
 	logger := NewEventLogger(sessionID, root)
+	logger.Register()
+	defer logger.Unregister()
 
 	for {
 		// 1. Read incoming message line from Claude

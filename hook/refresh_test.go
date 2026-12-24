@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"rts/index"
+	"rts/internal/logsafe"
 )
 
 // spawned records every root a test asked spawnIndex to reindex.
@@ -16,13 +17,15 @@ var spawned []string
 
 // TestMain replaces spawnIndex for the whole package, so no test can fork a
 // real `rts index` by accident — a fixture that happened to write
-// symbols.json would otherwise start one.
+// symbols.json would otherwise start one. It also gives the package a
+// throwaway HOME and fails the run if the real event log gained a scratch
+// event (see logsafe.Main).
 func TestMain(m *testing.M) {
 	spawnIndex = func(root string) error {
 		spawned = append(spawned, root)
 		return nil
 	}
-	os.Exit(m.Run())
+	os.Exit(logsafe.Main(m.Run))
 }
 
 func resetSpawned(t *testing.T) {
