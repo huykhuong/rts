@@ -430,47 +430,49 @@ func TestFormatSymbolMiss_TrueUnknownStillMentionsReindexing(t *testing.T) {
 	if strings.Contains(got, "Did you mean") {
 		t.Errorf("offered a suggestion for something with no near match:\n%s", got)
 	}
-	if !strings.Contains(got, "rts index") {
-		t.Errorf("a genuine unknown should still offer reindexing as a possibility:\n%s", got)
+	if !strings.Contains(got, "rts index") || !strings.Contains(got, "search_text") {
+		t.Errorf("a genuine unknown should name staleness as one possibility and the way to search:\n%s", got)
 	}
 }
 
-func TestSuggestSymbols_MatchesOnTheLastSegment(t *testing.T) {
-	// A wrong guess is usually a wrong namespace around a right class name.
+func TestFormatSymbolMiss_OffersTheSameNameUnderAnotherNamespaceWithItsLine(t *testing.T) {
+	// A wrong guess is usually a wrong namespace around a right class name:
+	// VisualizationVersion::Recorder missed in steroidd, where the class is
+	// VisualizationSource::Recorder, a compact `class A::B` definition the
+	// old suggester could not see because it keyed on the bare name.
 	idx := symbolIndex(
-		index.Symbol{Name: "PdfRequester", Kind: "class", Path: "a.rb", Line: 1, Container: "Report"},
-		index.Symbol{Name: "PdfRequester", Kind: "class", Path: "b.rb", Line: 1, Container: "CustomReport"},
+		index.Symbol{Name: "VisualizationSource::Recorder", Kind: "class", Path: "app/models/concerns/visualization_source/recorder.rb", Line: 1},
+		index.Symbol{Name: "Recorder", Kind: "class", Path: "b.rb", Line: 3, Container: "CspViolation"},
+		index.Symbol{Name: "User", Kind: "class", Path: "app/models/user.rb", Line: 1},
 	)
 
-	got, close := suggestSymbols("Wrong::Namespace::PdfRequester", idx)
-	if !close {
-		t.Error("a right name under a wrong namespace should count as close")
-	}
-	if len(got) == 0 {
-		t.Fatal("no suggestions for a right name under a wrong namespace")
-	}
-	for _, s := range got {
-		if !strings.Contains(s, "PdfRequester") {
-			t.Errorf("unrelated suggestion %q", s)
+	got := formatSymbolMatches("VisualizationVersion::Recorder", nil, "", idx)
+
+	for _, want := range []string{"Did you mean", "VisualizationSource::Recorder", "recorder.rb:1", "CspViolation::Recorder"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("miss answer lacks %q:\n%s", want, got)
 		}
+	}
+	if strings.Contains(got, "User") {
+		t.Errorf("an unrelated name was offered:\n%s", got)
 	}
 }
 
-func TestSuggestSymbols_BoundedAndNilSafe(t *testing.T) {
-	if got, _ := suggestSymbols("Anything", nil); got != nil {
-		t.Errorf("a nil index should yield no suggestions, got %v", got)
-	}
-
+func TestFormatSymbolMiss_IsBounded(t *testing.T) {
 	var symbols []index.Symbol
 	for i := 0; i < 40; i++ {
 		symbols = append(symbols, index.Symbol{
-			Name: "PdfRequester", Kind: "class", Path: "a.rb", Line: 1,
+			Name: "PdfRequester", Kind: "class", Path: fmt.Sprintf("a%d.rb", i), Line: 1,
 			Container: fmt.Sprintf("Ns%d", i),
 		})
 	}
 
-	if got, _ := suggestSymbols("PdfRequestor", symbolIndex(symbols...)); len(got) > maxSymbolSuggestions {
-		t.Errorf("returned %d suggestions, cap is %d", len(got), maxSymbolSuggestions)
+	got := formatSymbolMatches("PdfRequestor", nil, "", symbolIndex(symbols...))
+	if rows := strings.Count(got, ".rb:"); rows != maxSymbolSuggestions {
+		t.Errorf("offered %d names, want the cap of %d:\n%s", rows, maxSymbolSuggestions, got)
+	}
+	if got := formatSymbolMatches("Anything", nil, "", nil); !strings.Contains(got, "No symbols named") {
+		t.Errorf("a nil index should still answer the miss: %q", got)
 	}
 }
 
@@ -487,6 +489,8 @@ func TestFormatSymbolMatches_UsesRubySeparators(t *testing.T) {
 		{"method", "Projects::Reports#Thing"},
 		{"class_method", "Projects::Reports.Thing"},
 		{"scope", "Projects::Reports.Thing"},
+		{"association", "Projects::Reports#Thing"},
+		{"column", "Projects::Reports.Thing"},
 	}
 
 	for _, tc := range tests {

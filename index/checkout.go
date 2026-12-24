@@ -51,7 +51,7 @@ func CheckoutIndex(dir string) (*IndexFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &checkoutEntry{dir: dir, idx: &IndexFile{Version: 1, GeneratedAt: fp.GeneratedAt, Symbols: symbols}, fp: fp}
+	e := &checkoutEntry{dir: dir, idx: &IndexFile{Version: IndexVersion, GeneratedAt: fp.GeneratedAt, Symbols: symbols}, fp: fp}
 
 	checkoutIndexes.entries = append([]*checkoutEntry{e}, checkoutIndexes.entries...)
 	if len(checkoutIndexes.entries) > maxCheckoutIndexes {

@@ -90,10 +90,15 @@ func ParseTypeScript(path string, source []byte) []Symbol {
 			switch {
 			case depth == 0 && tsAnonClassPattern.MatchString(trimmed):
 				// `export default class extends Controller` — every
-				// Stimulus controller. The class has no name to index, but
-				// its methods do, filed under no container; the path says
-				// which controller they belong to.
-				classes = append(classes, openClass{body: 1})
+				// Stimulus controller. The class has no name in the code,
+				// so it is indexed under the one its file gives it, the
+				// way sessions name it: forms/autogrow_controller.js is
+				// AutogrowController, and its methods are filed under that.
+				name := classNameFromFile(path)
+				if name != "" {
+					symbols = append(symbols, Symbol{Name: name, Kind: "class", Path: path, Line: lineNum})
+				}
+				classes = append(classes, openClass{name: name, body: 1})
 			case depth == 0:
 				if sym, opensClass := topLevelSymbol(trimmed); sym != nil {
 					sym.Path, sym.Line = path, lineNum
@@ -122,6 +127,25 @@ func ParseTypeScript(path string, source []byte) []Symbol {
 	}
 
 	return symbols
+}
+
+// classNameFromFile turns a script's file name into the class name it
+// stands for: autogrow_controller.js and autogrow-controller.ts become
+// AutogrowController. "" when the name has no letters to camelize.
+func classNameFromFile(path string) string {
+	base := filepath.Base(path)
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	var b strings.Builder
+	for _, part := range strings.FieldsFunc(base, func(r rune) bool { return r == '_' || r == '-' }) {
+		b.WriteString(strings.ToUpper(part[:1]) + part[1:])
+	}
+	name := b.String()
+	if name == "" || !(name[0] >= 'A' && name[0] <= 'Z') {
+		return ""
+	}
+	return name
 }
 
 // topLevelSymbol matches a declaration at file scope.

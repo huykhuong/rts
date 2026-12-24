@@ -53,6 +53,11 @@ type Event struct {
 	FollowedCodeLink string   `json:"followed_code_link,omitempty"`
 	CodeFilesScanned int      `json:"code_files_scanned,omitempty"`
 	ElapsedMs        int      `json:"elapsed_ms,omitempty"`
+
+	// find_symbol only: the tier a hit came from (index.FindResult.MatchKind:
+	// exact, member, segment, suffix, namespace, case), so the log can tell
+	// which kinds of lookup the looser tiers rescue.
+	Match string `json:"match,omitempty"`
 }
 
 // EventLogger writes JSONL events to ~/.rts/events.jsonl. It's safe for

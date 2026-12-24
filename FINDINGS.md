@@ -1152,3 +1152,131 @@ I reviewed the new denials in four rounds and fixed each cause I found.
   replay as allowed.
 - Reads through `bin/rails runner`, through script files, and through
   `while read f` loops remain invisible to the hook.
+
+## Why find_symbol still missed, and what is left
+
+The event log holds 1,000 `find_symbol` calls made in steroidd (main checkout
+and its worktrees) since 2026-09-09. Before 2026-12-15 14:00 (+07:00), when PR
+#15/#16 went in, 80 of 938 missed: 8.5%, falling month by month (September
+10.4%, October 12.7%, November 8.1%, December 4.4%). From then to 2026-12-24,
+1 of 62 missed (1.6%, 26 sessions): `Schematist`, a gem's class.
+
+Each of the 66 distinct missed names was checked against steroidd's history:
+whether `dev` defined it when it was asked for, whether a branch did, and
+whether the current code does.
+
+| Cause | Names | Misses |
+|---|---:|---:|
+| **Fixed now** | | |
+| A gem's class (Schematist, Positioning, RubyUI::HoverCard) | 3 | 12 |
+| An association (`has_many :included_report_chapters`) | 4 | 4 |
+| A `Data.define` constant (`Value`, `Dataset`, `Pdf::RenderedHtml`) | 3 | 3 |
+| A name used only as a namespace (`class Pdf::PriorityCard::Component`) | 2 | 2 |
+| `attr_accessor :lookup_only` | 1 | 1 |
+| Owner and member (`ReportChapter#to_markdown`) | 1 | 1 |
+| A Stimulus controller (`AutogrowController`) | 1 | 1 |
+| A column from db/schema.rb (`html_slide`) | 1 | 1 |
+| **Already answered by today's index (timing)** | | |
+| On a branch then, merged since | 15 | 18 |
+| On `dev` then, but not yet in the index | 8 | 8 |
+| Not indexed then (an alias, a `Data.define`, a column), defined plainly since | 3 | 5 |
+| **Still missing: nothing by that name exists** | | |
+| Removed or renamed since (`HtmlGenerator`, `BoardParts::ConversionPass`) | 8 | 9 |
+| A wrong form of a real name (`VisualizationVersion::Recorder`, `Proofread`) | 9 | 9 |
+| A route helper (`project_phase_workshop`) | 1 | 1 |
+| A guess with nothing near it (`ProjectAlias`, `LikeC4`) | 6 | 6 |
+
+The timing rows are the misses the refresh, the reindex on a stale miss and
+the worktree fallback already deal with. Ruby-side parser gaps, gems and the
+query's shape caused the rest that could be fixed.
+
+### What changed
+
+- **The Ruby parser lost its place in 14% of files.** An endless method
+  (`def label = "x"`), a one-line `class Error < StandardError; end`,
+  `private def`, `class << self`, `x = if ...`, and an `end` or `if` inside a
+  heredoc each moved the nesting count without the matching move, and every
+  symbol after it was filed under the wrong class. 1,564 of steroidd's 10,899
+  Ruby files ended the parse unbalanced; now 10 do (a `%w[...]` word list
+  spanning lines, a heredoc opened inside a string). Containers are also full
+  names now (`Projects::Reports`, not `Reports`), and defs in `class << self`
+  and `class_methods do` are class methods.
+- **The index records what Rails and metaprogramming define**: associations,
+  `attr_*` and `attribute`, `delegate` (with its prefix), `alias_method` and
+  `alias`, `define_method(:literal)`, CamelCase constants (`Data.define`,
+  `Struct.new` and `Class.new` as classes, whose `do` block is their body, and
+  `Foo = Other::Class` as an alias), db/schema.rb columns under their table,
+  and a Stimulus `export default class extends Controller` under the name its
+  file gives it.
+- **The query reads more shapes**: `Owner#member` and `Owner.member` (also a
+  member defined in a concern namespaced under the owner), a name that only
+  ever appears as a namespace (answered with up to 10 classes inside it), and
+  letter case (`HTMLGenerator`) between names of the same sort only, so
+  `Proofread` is not answered with a method `proofread`. Stand-ins never hide
+  a real definition: a column answers only when nothing else has the name, and
+  a constant alias or a Stimulus controller follows the classes the looser
+  tiers find (`ProofreadsController` gives the Rails controller, then the
+  Stimulus one).
+- **A gem's class is looked up in the gem.** On a miss whose first segment
+  names a gem in Gemfile.lock (`Schematist` is schematist, `RubyUI` is
+  ruby_ui), the installed gem is found in vendor/bundle, the version managers'
+  Ruby installs (the project's .ruby-version first) or the system gem
+  directories, its lib/ and app/ are parsed once per process, and the answer
+  gives absolute paths under "from the gem schematist 1.1.0". A locked gem
+  that is not installed is named in the miss. Logged with `"source":"gem"`.
+- **A miss names the nearest definitions with their lines**, at most 5, in
+  place of a bare list of names: the same name under another namespace first
+  (ranked by how much of the namespace it shares: `VisualizationSource::Recorder`
+  for `VisualizationVersion::Recorder`), then a longer or shorter form
+  (`Proofreader` for `Proofread`), then a typo, ignoring case, underscores and
+  a trailing `?`/`!`. With nothing near, it says so and names search_text.
+  Miss answers average 504 chars against 265 before; the old list cost a
+  second lookup to get a path.
+- **Events carry `match`**, the tier a hit came from, so the log can now show
+  which of these looser tiers earn their keep.
+- **An old index is rebuilt.** `IndexVersion` (now 2) is stamped into
+  fingerprints.json; one without it reads as `ErrIndexOutdated`, which the
+  SessionStart hook already treats like missing fingerprints (it spawns
+  `rts index`), and a find_symbol miss now reindexes on it as on drift.
+
+### Replay
+
+Every historically missed name, looked up against an index of today's
+steroidd built into a temp directory: the old code finds 26 of the 66, the
+new 42 (16 more, 3 of them in gems). The 24 left name nothing defined in the
+current code. For 5 of the 9 wrong forms the miss answer's first line is the
+name that exists (`VisualizationSource::Recorder`, `Proofreader`,
+`mark_proofread`, `Mcp::TimelineEvents`, `CustomReportPage::ValueCreation`);
+for the others it is lower in the five, or the intent is unclear. Weighted by misses: of the 81 misses since 2026-09-09, 25 would
+still miss today, all of them names that do not exist.
+
+The 698 distinct names ever looked up were replayed too: the old code finds
+636, the new 649, and no name it found is lost. 35 answers changed, nearly all
+by a row or two more (an attribute or delegate of the same name); one lost a
+false row, a class inside a test's heredoc.
+
+### Size and speed
+
+On steroidd: 92,909 symbols become 100,386 (+8.0%; 3,413 columns, 1,447
+associations, 1,020 aliases, 720 attributes, 382 delegates, some 1,200 more
+classes); symbols.json grows from 18.04 to 19.63 MB (+8.8%) and loads in
+about 110 ms. A warm build takes 0.70 to 0.74 s against 0.78 s before: lines
+are dispatched on their first word before any pattern runs, and scripts are
+no longer parsed as Ruby first. A miss now costs about 30 ms for the looser
+tiers and the nearest names, plus 30 to 110 ms the first time a gem is parsed.
+
+### Limits
+
+- Names the index cannot see remain misses: route helpers, enum methods,
+  `define_method` with an interpolated name, `delegate_missing_to`, a
+  `Data.define` written with braces.
+- The gem lookup matches the gem's name to the constant's first segment; a
+  gem whose namespace differs (actionpack's ActionController) is not found,
+  nor a git-sourced gem under bundler/gems.
+- The brief's message for a rebuild still says the index has no
+  fingerprints when it was in fact built by an older rts; the rebuild itself
+  is right.
+- The mcp tests that do not set HOME (graph_test.go among them) write their
+  events into the real ~/.rts/events.jsonl: some 1,800 events sit there under
+  temporary-directory roots, this work's own test runs included. They do not
+  skew per-project numbers, but they inflate the log.

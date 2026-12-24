@@ -99,7 +99,8 @@ func TestParseTypeScript_FindsDeclarationsAndMethods(t *testing.T) {
 		"method BlobStore #hidden 56",
 		"class  Local 59",
 		"method Local read 60",
-		"method  connect 64",
+		"class  Blobs 63",
+		"method Blobs connect 64",
 	} {
 		if !got[want] {
 			t.Errorf("missing %q", want)
@@ -148,6 +149,23 @@ func TestMappable_NamesThatCanStandForAFeatureMember(t *testing.T) {
 	} {
 		if got := Mappable(tc.sym); got != tc.want {
 			t.Errorf("Mappable(%+v) = %v, want %v", tc.sym, got, tc.want)
+		}
+	}
+}
+
+func TestParseTypeScript_NamesAStimulusControllerAfterItsFile(t *testing.T) {
+	// "AutogrowController" missed: every Stimulus controller is an unnamed
+	// `export default class extends Controller`.
+	src := "import { Controller } from \"@hotwired/stimulus\"\n\nexport default class extends Controller {\n  connect() {\n  }\n}\n"
+	syms := ParseTypeScript("app/javascript/controllers/forms/autogrow_controller.js", []byte(src))
+
+	got := map[string]bool{}
+	for _, s := range syms {
+		got[fmt.Sprintf("%s %s %s %d", s.Kind, s.Container, s.Name, s.Line)] = true
+	}
+	for _, want := range []string{"class  AutogrowController 3", "method AutogrowController connect 4"} {
+		if !got[want] {
+			t.Errorf("missing %q in %v", want, got)
 		}
 	}
 }
