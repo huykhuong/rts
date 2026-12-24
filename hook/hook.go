@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -248,33 +247,11 @@ const denyMessage = "Native file access is disabled for this project. " +
 	"Use the view_file MCP tool instead (or view_bionic_skeleton / view_bionic_method for Ruby files). " +
 	"For part of a file, as with head, tail or sed -n, pass view_file offset and limit."
 
-// readingVerbs are Bash commands whose primary purpose is to emit file
-// contents. Any command starting with one of these is a candidate for
-// blocking — the final decision also requires that the target path is
-// under cwd.
-var readingVerbs = map[string]bool{
-	"cat":  true,
-	"less": true,
-	"more": true,
-	"bat":  true,
-	"view": true,
-	"head": true,
-	"tail": true,
-	"nl":   true,
-	"sed":  true,
-	"awk":  true,
-}
-
-// bashSegmentSplitter breaks a Bash command line into its top-level
-// pipeline segments so we can inspect each segment's leading verb.
-// It splits on unquoted `|`, `;`, `&&`, `||`. This is a heuristic —
-// it won't handle every exotic shell construct (heredocs, subshells
-// with `$(...)`, etc.) but it covers the vast majority of real usage.
-var bashSegmentSplitter = regexp.MustCompile(`\s*(?:\|\||&&|[|;])\s*`)
-
 // Decide inspects a PreToolUse payload and returns a deny reason if the
-// call should be blocked, or "" to allow it. Pure function — no I/O,
-// no side effects — which makes it trivial to test.
+// call should be blocked, or "" to allow it. It has no side effects; the
+// only I/O is finding the checkout's root and checking that a bare file
+// name exists.
+//
 
 // The native Read tool is no longer blocked. Claude Code's Edit/Write
 // tools require a prior native Read as a safety precondition, so
@@ -282,8 +259,10 @@ var bashSegmentSplitter = regexp.MustCompile(`\s*(?:\|\||&&|[|;])\s*`)
 // tells Claude to prefer view_file for exploratory reads — this is
 // a soft-prefer setup rather than a hard block.
 //
-// Bash reads (cat/sed/head/etc.) remain blocked, since those are
-// unpaginated and the primary source of accidental token waste.
+// Bash reads and searches of project code (cat, sed -n, head, grep, rg,
+// git grep, a python one-liner that prints a file...) remain blocked,
+// since those are unpaginated and the primary source of accidental token
+// waste. See bashDenyReason for what counts.
 func Decide(input PreToolUseInput) string {
 	// Kill switch. When RTS is disabled the MCP tools all refuse to work,
 	// so the hook must stand down too — otherwise Claude Code is left with
@@ -301,11 +280,7 @@ func Decide(input PreToolUseInput) string {
 	if err := json.Unmarshal(input.ToolInput, &t); err != nil {
 		return ""
 	}
-	if checkBashCommand(t.Command, input.Cwd) {
-		return denyMessage
-	}
-
-	return ""
+	return bashDenyReason(t.Command, input.Cwd)
 }
 
 func isUnderCwd(path, cwd string) bool {
@@ -329,90 +304,4 @@ func isUnderCwd(path, cwd string) bool {
 	// Ensure trailing separator on cwd so "/cwd" doesn't match "/cwdother".
 	cwdWithSep := absCwd + string(filepath.Separator)
 	return absPath == absCwd || strings.HasPrefix(absPath, cwdWithSep)
-}
-
-// checkBashCommand returns true when the command contains a file-reading
-// verb (cat, sed, head, etc.) targeting a path plausibly under cwd.
-//
-// Permissive detection strategy: for every top-level pipeline segment,
-// if the segment starts with a reading verb AND has at least one
-// argument that looks like a project-relative path (doesn't start with
-// '/', '~', or '-'), we treat it as a project file read and block.
-//
-// This over-blocks a little (e.g., `cat - | grep foo` reads stdin, not
-// a file, but if any arg looks path-like we'll flag it). The tradeoff
-// is deliberate — we chose permissive over strict earlier because
-// silent bypasses defeat the whole point of the hook.
-func checkBashCommand(command, cwd string) bool {
-	segments := bashSegmentSplitter.Split(command, -1)
-	for _, seg := range segments {
-		if segmentReadsProjectFile(seg, cwd) {
-			return true
-		}
-	}
-	return false
-}
-
-// segmentReadsProjectFile checks a single pipeline segment: does it
-// start with a reading verb and reference a path-like argument that
-// resolves under cwd?
-func segmentReadsProjectFile(segment, cwd string) bool {
-	segment = strings.TrimSpace(segment)
-	if segment == "" {
-		return false
-	}
-
-	fields := strings.Fields(segment)
-	if len(fields) == 0 {
-		return false
-	}
-
-	verb := fields[0]
-	// Strip common prefixes like `sudo`, `command`, `\cat` (leading backslash
-	// used to bypass shell aliases).
-	verb = strings.TrimPrefix(verb, `\`)
-	if !readingVerbs[verb] {
-		return false
-	}
-
-	// Examine remaining arguments. Any arg that looks like a path pointing
-	// into the project is enough to flag this segment.
-	for _, arg := range fields[1:] {
-		if looksLikeProjectPath(arg, cwd) {
-			return true
-		}
-	}
-	return false
-}
-
-// looksLikeProjectPath heuristically decides whether a Bash argument is
-// a project-file reference we care about. Permissive by design: we err
-// toward flagging when uncertain.
-func looksLikeProjectPath(arg, cwd string) bool {
-	// Strip surrounding quotes if present. Real shells do this too.
-	arg = strings.Trim(arg, `"'`)
-
-	if arg == "" {
-		return false
-	}
-
-	// Flags aren't paths.
-	if strings.HasPrefix(arg, "-") {
-		return false
-	}
-
-	// Home-relative paths (~/foo) are outside the project.
-	if strings.HasPrefix(arg, "~") {
-		return false
-	}
-
-	// Absolute paths: block only if inside cwd.
-	if filepath.IsAbs(arg) {
-		return isUnderCwd(arg, cwd)
-	}
-
-	// Relative paths: resolve against cwd and check.
-	// (We already skipped flags and home paths above, so anything
-	// else relative is treated as a project path candidate.)
-	return isUnderCwd(arg, cwd)
 }

@@ -1010,3 +1010,145 @@ signal for files that hold no Ruby (prompts, stylesheets, JavaScript).
 - `rts index` gained a step (`main.go`, `pruneGraph`) that reloads the
   symbols it just wrote, about 0.1 s, to stamp the cache with what the MCP
   server will load.
+
+## Bash reads that slipped past the hook
+
+This section replaces the description in *The Bash hook is a heuristic and can
+be bypassed* above. That description is about the old hook.
+
+The old hook checked only the first word of each `|`, `;`, `&&` or `||`
+segment. If that word was `cat`, `head`, `tail`, `sed`, `awk`, `nl`, `less`,
+`more`, `bat` or `view`, and any other word in the segment resolved under the
+session's cwd, it denied the command. It never looked at `grep`, `rg` or
+`git grep`. It ignored newlines and `$(...)`, and it resolved every relative
+word against the session's cwd, even after a `cd` somewhere else.
+
+### What the transcripts show
+
+The corpus is every Bash `tool_use` in the 29 steroidd transcripts under
+`~/.claude/projects/` (main checkout, six worktrees and their subagents),
+dated 2026-11-07 to 2026-12-24: 3,724 commands, 2,528 of them between
+2026-11-15 and 2026-12-15. The tool result after each call shows whether the
+hook denied it. The old hook's code, replayed over the corpus, agrees with
+those results on 3,722 of the 3,724 commands.
+
+A "code read" here is a command that prints project source: a read, or a
+search that prints matching lines, of a file in the checkout, the main
+checkout or a sibling worktree. Logs, `tmp/`, `vendor/`, `node_modules/`,
+`docs/`, dot directories, Markdown and text files do not count. Neither does
+anything that prints only a count, a file list or history. The corpus has
+523 code reads, 344 of them in the month window. The old hook denied 36 of
+the 523 (19 in the window), so 487 got through (325 in the window). That
+fits the estimate of about 360 bypasses.
+
+The bypasses were almost all searches and script reads, which the old hook
+never examined, not the `cat` and `sed -n` it was written for. The table
+counts the commands that print code by what printed it. A command with two
+shapes is counted under both.
+
+| Shape | Only inspection | Also edits or runs something |
+|---|---|---|
+| `grep` (including `command grep`, `/usr/bin/grep`) | 146 | 56 |
+| `rg` | 89 | 22 |
+| `git grep` on the working tree | 43 | 31 |
+| `rtk proxy git grep` | 18 | 5 |
+| `python3 -c "...open('app/...')..."` | 51 | 3 |
+| `python3 - <<EOF` reading a source file | 46 | 10 |
+| `rtk proxy grep` / `rtk grep` | 8 | 1 |
+| `ruby -e 'File.read(...)'` | 4 | 0 |
+| `rtk proxy sed -n`, `rtk proxy cat` | 2 | 1 |
+
+These shapes overlap with the ones above. Of the 365 inspection-only
+commands, 299 are pipelines and 274 are compound (`;`, `&&` or several
+lines). 58 use a glob or brace path, 29 loop with `for f in ...; do ...
+"$f"`, and 15 start with `cd dir &&`. Four use command substitution, two use
+a here-string, and one uses an absolute path into a worktree.
+
+The old hook also made many false denials. It denied 229 commands on replay,
+and only 36 of them printed code. The other 193 were false positives:
+
+- 52 `cd`'d into another repo first, such as `~/Development/virtual-me`.
+- 41 read logs or `tmp/`.
+- 29 were `cat > file <<EOF` writes.
+- 23 had an option value taken for a path. `tail -n 60` counted as a read of a
+  file named `60`, and `head -c 6000` as a read of `6000`.
+- 48 more were other non-code reads: home dotfiles, `~/.virtual-me`,
+  `git show rev:path | sed -n`, and `sed -n 1,5p` applied to an `ls` listing.
+
+### What the hook does now
+
+`hook/shell.go` now parses the command line. It handles quotes, escapes,
+pipes, lists, newlines, redirections, heredocs, here-strings, and command and
+process substitution. `hook/bashread.go` then classifies each simple command:
+
+- It follows `cd`, `git -C`, variable assignments, `export` and `for` loop
+  variables.
+- It strips wrappers: `command`, `env`, `timeout`, `rtk`, `rtk proxy`,
+  `xargs`, a leading backslash and absolute binary paths.
+- It parses the options of each reader and search tool, so the pattern and
+  option values are not taken for paths.
+
+A command line is denied only when every part of it is inspection and at
+least one part prints project code. Inspection means reads, searches,
+listings, echoes, read-only git, and scripts that neither write nor spawn
+anything. A search is denied with a short pointer to `search_text`,
+`find_symbol` and `view_file` with offset and limit. A read gets the existing
+`view_file` message.
+
+On the corpus, the new hook denies 389 of the 523 code reads (74%, against 7%
+before). That covers 365 of the 487 bypasses (75%) and 24 of the old hook's
+36 catches. In the month window it denies 274 of 344 (80%), which covers 262
+of the 325 bypasses. Every one of the 389 denials prints project code. None of
+the old hook's 193 false positives is denied any more.
+
+### What is deliberately allowed
+
+- **A code read in a command that also edits, writes or runs something.**
+  This covers 122 commands, for example `sed -i ... && grep -n ... file`, a
+  Python script that reads and writes a file, `bin/rails test ...; grep ...`,
+  a `> file` redirect and `rubocop`. Denying the read would also deny the edit
+  or the test run. This also stops denying 12 commands that the old hook
+  caught.
+- **Listings.** 92 `ls`/`find` listings and 54 `grep -l`/`rg -l`/`-c`
+  commands, which print only file names or counts. `find -exec cat` and
+  `| xargs grep` after a listing of code are still denied. Whether plain
+  listings should point to `list_directory` is still open.
+- **History.** 44 `git show rev:path` and 29 `git grep` on a revision.
+  `git diff`, `git log -p` and `git blame` are also allowed. RTS cannot read a
+  past revision.
+- **Non-code and other places.** Logs, `tmp/`, scratchpads, `vendor/`,
+  `node_modules/`, `docs/`, dot directories, `.md`/`.txt`/`.log` files, other
+  repos, and paths the hook cannot resolve, such as an unknown variable or a
+  `cd` to an unknown place.
+- **Commands it does not recognize, and script files.** Rails runner, bundle,
+  `python3 script.py` and the like. Their reads are invisible to the hook.
+
+### False-positive review
+
+I reviewed the new denials in four rounds and fixed each cause I found.
+
+1. A first pass over 85 new denials found six false positives. All were
+   Python scripts with a regex or bare file name in a string literal that
+   was taken for a path. A literal now counts as a path only if it has a
+   directory part and its first directory exists.
+2. A random sample of 40 had one false positive. A `for` variable was
+   expanded inside a `python3 -c` body, which split the body into extra
+   arguments.
+3. A second sample of 40 had one false positive. A `~/...` literal pointing
+   to another repo was resolved as if it were inside the project.
+4. A third sample of 40 had no false positives. The closest call was a Python
+   dry run of string replacements that prints a code excerpt and writes
+   nothing. That is a read.
+
+### What is not verified
+
+- The replay calls the decision function. It does not run the installed
+  binary under Claude Code.
+- The rtk hook may rewrite a command before or alongside this one. The
+  transcripts show commands as Claude wrote them, and that is what the replay
+  uses.
+- Bare names and `git grep` paths are checked against the files on disk
+  today. Two worktrees in the corpus are gone, so a few of their commands
+  replay as allowed.
+- Reads through `bin/rails runner`, through script files, and through
+  `while read f` loops remain invisible to the hook.
