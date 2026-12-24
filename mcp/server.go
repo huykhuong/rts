@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -182,13 +183,13 @@ func handleToolsList(id json.RawMessage) {
 
 	findSymbolTool := Tool{
 		Name:        "find_symbol",
-		Description: "Find where a Ruby symbol (class, module, method, class method, scope, or constant) is defined in the project. Returns the file path, line number, and enclosing container for every definition matching the given name. Use this INSTEAD of `grep -rn 'def method_name'` or `grep -rn 'class Foo'` — it's exact, fast, and free of noise. Requires that `rts index` has been run in the project. If the index is stale after significant refactors, re-run `rts index`.",
+		Description: "Find where a symbol is defined: a Ruby class, module, method, class method, scope, constant (including Data.define and Struct.new classes), association, attr_*/attribute, delegate, alias, db/schema.rb column, or a TypeScript/JavaScript class, function, type or Stimulus controller. Returns the file path, line number, and enclosing container for every definition matching the given name. Use this INSTEAD of `grep -rn 'def method_name'` or `grep -rn 'class Foo'` — it's exact, fast, and free of noise. A class from a gem in Gemfile.lock is found in the installed gem. A miss lists the nearest existing names with their lines.",
 		InputSchema: InputSchema{
 			Type: "object",
 			Properties: map[string]Property{
 				"name": {
 					Type:        "string",
-					Description: "The exact symbol name to look up (e.g., 'User', 'calculate_metrics', 'active'). Case-sensitive; matches classes, modules, methods, class methods, scopes, and top-level constants.",
+					Description: "The symbol name to look up: bare ('User', 'calculate_metrics'), qualified ('Projects::Reports::PdfDownloadsController') or owner and member ('Report#to_markdown', 'Report.active'). Case-sensitive, with a fallback for names that differ only in letter case.",
 				},
 			},
 			Required: []string{"name"},
@@ -735,14 +736,23 @@ func handleFindSymbol(args map[string]json.RawMessage, id json.RawMessage, root 
 	// falls back to grep. So a miss checks whether the code has moved since
 	// the last index (a tenth of a second on steroidd) and, if it has,
 	// reindexes and asks again (about two seconds) before answering.
+	//
+	// An index built by an older rts, whose parsers recorded less, is
+	// rebuilt the same way: the miss may be exactly what it did not record.
 	var refreshed string
 	if len(result.Symbols) == 0 {
-		if drift, err := index.CheckDrift(root); err == nil && drift.Stale() {
+		drift, err := index.CheckDrift(root)
+		outdated := errors.Is(err, index.ErrIndexOutdated)
+		if (err == nil && drift.Stale()) || outdated {
 			if reindexNow(root) == nil {
 				if fresh, err := indexCache.Get(); err == nil {
 					idx = fresh
 					result = index.Find(idx, name)
-					refreshed = fmt.Sprintf("# The index was behind the code (%s); re-indexed before answering.\n", drift.Describe())
+					if outdated {
+						refreshed = "# The index was built by an older rts; re-indexed before answering.\n"
+					} else {
+						refreshed = fmt.Sprintf("# The index was behind the code (%s); re-indexed before answering.\n", drift.Describe())
+					}
 				}
 			}
 		}
@@ -765,7 +775,37 @@ func handleFindSymbol(args map[string]json.RawMessage, id json.RawMessage, root 
 		// and the answer is logged with the same "worktree" source.
 		idx, result, marked, source, fromBranch = c.idx, c.result, c.marked, "worktree", c.note
 	}
-	resultText := refreshed + fromBranch + formatMarkedSymbolMatches(name, result.Symbols, result.MatchKind, idx, marked)
+	// Still a miss, and the name looks like a gem's (Schematist, from the
+	// schematist gem): the gem's installed source is indexed and asked.
+	var gemNote string
+	missIdx := idx
+	if len(result.Symbols) == 0 {
+		if g, ok := gemFor(root, name); ok {
+			if g.Dir == "" {
+				gemNote = fmt.Sprintf("# %q looks like it comes from the gem %s %s (Gemfile.lock), whose source is not installed where RTS looks.\n", name, g.Name, g.Version)
+			} else if gi := index.GemIndex(g); gi != nil {
+				if found := index.Find(gi, name); len(found.Symbols) > 0 {
+					// A gem reopens its top module in every file; the
+					// shallowest file, lib/schematist.rb, is the one to read.
+					sort.SliceStable(found.Symbols, func(i, j int) bool {
+						return strings.Count(found.Symbols[i].Path, "/") < strings.Count(found.Symbols[j].Path, "/")
+					})
+					for i := range found.Symbols {
+						found.Symbols[i].Path = filepath.Join(g.Dir, found.Symbols[i].Path)
+					}
+					idx, result, source = gi, found, "gem"
+					fromBranch = fmt.Sprintf("# Not defined in this project: from the gem %s %s.\n", g.Name, g.Version)
+				}
+			}
+		}
+	}
+
+	var resultText string
+	if len(result.Symbols) == 0 {
+		resultText = refreshed + fromBranch + gemNote + formatSymbolMiss(name, missIdx)
+	} else {
+		resultText = refreshed + fromBranch + formatMarkedSymbolMatches(name, result.Symbols, result.MatchKind, idx, marked)
+	}
 
 	logger.Log(Event{
 		Tool:          "find_symbol",
@@ -773,6 +813,7 @@ func handleFindSymbol(args map[string]json.RawMessage, id json.RawMessage, root 
 		Matches:       len(result.Symbols),
 		Source:        source,
 		ResponseChars: len(resultText),
+		Match:         matchLabel(result),
 	})
 
 	resp := ToolResponse{
@@ -785,6 +826,19 @@ func handleFindSymbol(args map[string]json.RawMessage, id json.RawMessage, root 
 
 	out, _ := json.Marshal(resp)
 	writeLine(string(out))
+}
+
+// gemFor is index.GemFor, held in a variable so tests can point it at a gem
+// they made.
+var gemFor = index.GemFor
+
+// matchLabel is the tier a find_symbol answer came from, for the event log:
+// "" for a miss.
+func matchLabel(r index.FindResult) string {
+	if len(r.Symbols) == 0 {
+		return ""
+	}
+	return r.MatchKind
 }
 
 // checkoutIndex is index.CheckoutIndex, held in a variable so tests can see
@@ -1075,39 +1129,61 @@ func formatMarkedSymbolMatches(name string, matches []index.Symbol, matchKind st
 	// defined?"; the qualified names in the rows below already show the
 	// query was unqualified, so the header saying so too bought nothing and
 	// cost the result its credibility.
+	shown := matches
 	switch matchKind {
 	case "segment", "suffix":
 		fmt.Fprintf(&buf, "Found %d symbol(s) matching %q (qualified differently in the code):\n",
 			len(matches), name)
+	case "member":
+		fmt.Fprintf(&buf, "Found %d symbol(s) matching %q:\n", len(matches), name)
+	case "case":
+		fmt.Fprintf(&buf, "Found %d symbol(s) matching %q apart from letter case:\n", len(matches), name)
+	case "namespace":
+		// Nothing defines the name itself (class Pdf::PriorityCard::Component
+		// makes PriorityCard a namespace without a line of its own), so the
+		// answer is what is inside it, briefly.
+		fmt.Fprintf(&buf, "%q has no definition of its own; it is the namespace of:\n", name)
+		if len(shown) > maxNamespaceRows {
+			shown = shown[:maxNamespaceRows]
+		}
 	default:
 		fmt.Fprintf(&buf, "Found %d symbol(s) named %q:\n", len(matches), name)
 	}
 
-	for i, m := range matches {
-		// Render the name the way Ruby writes it, because this output gets
-		// read and copied. A nested class is Projects::Reports::Controller,
-		// never Projects::Reports.Controller — the separators were swapped
-		// here, so a class came out with a dot (not valid Ruby) and a class
-		// method came out with "::" (also wrong).
-		qualified := m.Name
-		if m.Container != "" {
-			switch m.Kind {
-			case "method":
-				qualified = m.Container + "#" + m.Name // User#full_name
-			case "class_method", "scope":
-				qualified = m.Container + "." + m.Name // User.active
-			default:
-				qualified = m.Container + "::" + m.Name // Report::PdfRequester
-			}
-		}
-		fmt.Fprintf(&buf, "  %-13s %-40s %s:%d", m.Kind, qualified, m.Path, m.Line)
+	for i, m := range shown {
+		fmt.Fprintf(&buf, "  %-13s %-40s %s:%d", m.Kind, displayName(m), m.Path, m.Line)
 		if marked[i] {
 			buf.WriteString("  (branch)")
 		}
 		buf.WriteString("\n")
 	}
+	if more := len(matches) - len(shown); more > 0 {
+		fmt.Fprintf(&buf, "  ... and %d more under it\n", more)
+	}
 
 	return buf.String()
+}
+
+// maxNamespaceRows bounds a namespace answer's listing.
+const maxNamespaceRows = 10
+
+// displayName renders a symbol's name the way Ruby writes it, because this
+// output gets read and copied. A nested class is Projects::Reports::Controller,
+// never Projects::Reports.Controller — the separators were swapped here once,
+// so a class came out with a dot (not valid Ruby) and a class method came
+// out with "::" (also wrong).
+func displayName(m index.Symbol) string {
+	if m.Container == "" {
+		return m.Name
+	}
+	switch m.Kind {
+	case "method", "association", "attribute", "delegate", "alias":
+		return m.Container + "#" + m.Name // User#full_name
+	case "class_method", "scope", "column":
+		return m.Container + "." + m.Name // User.active, images.html_slide
+	default:
+		return m.Container + "::" + m.Name // Report::PdfRequester
+	}
 }
 
 // formatSymbolMiss answers a lookup that found nothing, and tries to answer
@@ -1120,105 +1196,34 @@ func formatMarkedSymbolMatches(name string, matches []index.Symbol, matchKind st
 // was told to reindex, which would not have helped, instead of being shown
 // the near-miss that would have.
 //
-// So near-misses come first, drawn from the names actually in the index — the
-// same "did you mean" view_bionic_method has offered all along, which was
-// simply never wired to the symbol lookup. Staleness is mentioned last, and
-// only as one possibility among two.
+// So the nearest names in the index come first, each with its file and line
+// so the next step is a read, not another lookup (index.Nearest: the same
+// name under another namespace, a longer or shorter form, a typo). Capped at
+// a few lines: a miss should cost less than the grep it replaces.
 func formatSymbolMiss(name string, idx *index.IndexFile) string {
 	var buf strings.Builder
 	fmt.Fprintf(&buf, "No symbols named %q found in the index.\n", name)
 
-	// Only a genuinely close name is offered. SuggestNames also returns a
-	// consolation list when nothing resembles the query, and a confident
-	// "did you mean: User?" in answer to a lookup for something unrelated is
-	// worse than admitting the miss — it invites a second wrong call.
-	if suggestions, close := suggestSymbols(name, idx); close && len(suggestions) > 0 {
-		fmt.Fprintf(&buf, "Did you mean: %s?\n", strings.Join(suggestions, ", "))
+	if near := index.Nearest(idx, name, maxSymbolSuggestions); len(near) > 0 {
+		buf.WriteString("Did you mean:\n")
+		for _, m := range near {
+			fmt.Fprintf(&buf, "  %-13s %-40s %s:%d\n", m.Kind, displayName(m), m.Path, m.Line)
+		}
 		return buf.String()
 	}
 
-	buf.WriteString("Nothing similar in the index either — check the spelling, " +
-		"or run `rts index` if this symbol was added since the last one.\n")
+	// Only a genuinely close name is offered: a confident "did you mean:
+	// User?" in answer to a lookup for something unrelated is worse than
+	// admitting the miss — it invites a second wrong call.
+	buf.WriteString("Nothing similar in the index either. It may be generated at runtime " +
+		"(a route helper, an enum method), come from a gem, or be newer than the last " +
+		"`rts index`; search_text finds it wherever it is written.\n")
 	return buf.String()
 }
 
 // maxSymbolSuggestions bounds the near-miss list. Enough to correct a wrong
 // namespace or a typo, short enough not to read as a result set.
-const maxSymbolSuggestions = 6
-
-// suggestSymbols finds names close to the query.
-//
-// The query's last "::" segment is what gets matched, because a wrong guess
-// is usually a wrong namespace around a right class name — which is exactly
-// the Projects::Reports::PdfDownloadsController case. Suggestions come back
-// fully qualified so the correction is visible: you asked for
-// Projects::Reports::X, the code has ClientPortal::X.
-// The bool reports whether the suggestions are actually close, mirroring
-// tool.SuggestNames — see formatSymbolMiss for why the distinction matters.
-func suggestSymbols(name string, idx *index.IndexFile) ([]string, bool) {
-	if idx == nil {
-		return nil, false
-	}
-
-	needle := name
-	if i := strings.LastIndex(needle, "::"); i >= 0 {
-		needle = needle[i+2:]
-	}
-
-	// Bare names are what SuggestNames compares; the qualified forms are what
-	// gets shown, so both are collected in one pass.
-	qualified := map[string][]string{}
-	bare := make([]string, 0, len(idx.Symbols))
-	seen := map[string]bool{}
-
-	for _, sym := range idx.Symbols {
-		if !seen[sym.Name] {
-			seen[sym.Name] = true
-			bare = append(bare, sym.Name)
-		}
-		full := sym.Name
-		if sym.Container != "" {
-			full = sym.Container + "::" + sym.Name
-		}
-		qualified[sym.Name] = appendUnique(qualified[sym.Name], full)
-	}
-
-	// The exact-segment case first, and it is the important one: the query
-	// named a real class under a namespace that does not exist. Find cannot
-	// answer it — its tiers compare against the whole query string — and
-	// tool.SuggestNames deliberately skips exact matches, because in method
-	// extraction an exact match would already have been found. Here it is
-	// the answer, so it is handled before the fuzzy pass rather than lost
-	// between the two.
-	if exact := qualified[needle]; len(exact) > 0 {
-		if len(exact) > maxSymbolSuggestions {
-			exact = exact[:maxSymbolSuggestions]
-		}
-		return exact, true
-	}
-
-	candidates, close := tool.SuggestNames(needle, bare)
-
-	var out []string
-	for _, c := range candidates {
-		for _, full := range qualified[c] {
-			out = append(out, full)
-			if len(out) == maxSymbolSuggestions {
-				return out, close
-			}
-		}
-	}
-	return out, close
-}
-
-func appendUnique(list []string, value string) []string {
-	for _, existing := range list {
-		if existing == value {
-			return list
-		}
-	}
-	return append(list, value)
-}
+const maxSymbolSuggestions = 5
 
 func generateSessionID() string {
 	now := time.Now().UTC()

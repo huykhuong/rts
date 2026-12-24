@@ -159,7 +159,6 @@ func TestDecide_BashAllowsNonReadingCommands(t *testing.T) {
 		"rails db:migrate",
 		"echo hello",
 		"ls app/models",
-		"grep -r foo app/",
 		"find . -name '*.rb'",
 	}
 	for _, cmd := range commands {

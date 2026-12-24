@@ -1,6 +1,7 @@
 package index
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -348,5 +349,31 @@ func TestFingerprint_DetectsContentChange(t *testing.T) {
 	}
 	if a != fingerprint([]byte("class User\nend\n")) {
 		t.Error("identical content produced different fingerprints")
+	}
+}
+
+func TestCheckDrift_AnIndexBuiltByOlderParsersIsOutdated(t *testing.T) {
+	// Fingerprints written before IndexVersion existed carry no
+	// index_version. Their index lacks what the parsers now record, and
+	// every caller must hear that it needs rebuilding, not that it is fresh.
+	root := indexed(t, map[string]string{"app/models/user.rb": "class User\nend\n"})
+	old := `{"version":1,"generated_at":"2026-12-01T00:00:00Z","files":{"app/models/user.rb":"0"}}`
+	if err := os.WriteFile(filepath.Join(root, ".rts", "fingerprints.json"), []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := CheckDrift(root); !errors.Is(err, ErrIndexOutdated) {
+		t.Errorf("CheckDrift = %v, want ErrIndexOutdated", err)
+	}
+
+	fp, err := BuildFingerprints(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFingerprints(root, fp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckDrift(root); err != nil {
+		t.Errorf("a rebuilt index still reads as outdated: %v", err)
 	}
 }

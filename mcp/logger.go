@@ -42,6 +42,22 @@ type Event struct {
 	// same session had named as related, the map that named it.
 	RelatedShown    []string `json:"related_shown,omitempty"`
 	FollowedRelated string   `json:"followed_related,omitempty"`
+
+	// touchpoints only: the maps named in the answer's "Code links" section
+	// (links read from the code, not saved by a session); when this call
+	// asked for a map an earlier call in the same session named there, the
+	// map that named it; how many files were read to rebuild the code
+	// reference cache for this answer (0 when it was current); and how long
+	// the whole call took.
+	CodeLinksShown   []string `json:"code_links_shown,omitempty"`
+	FollowedCodeLink string   `json:"followed_code_link,omitempty"`
+	CodeFilesScanned int      `json:"code_files_scanned,omitempty"`
+	ElapsedMs        int      `json:"elapsed_ms,omitempty"`
+
+	// find_symbol only: the tier a hit came from (index.FindResult.MatchKind:
+	// exact, member, segment, suffix, namespace, case), so the log can tell
+	// which kinds of lookup the looser tiers rescue.
+	Match string `json:"match,omitempty"`
 }
 
 // EventLogger writes JSONL events to ~/.rts/events.jsonl. It's safe for

@@ -861,3 +861,422 @@ did not have to do." Do not quote a number for it. The claim RTS can defend is
 narrower and still worth making: the orientation now costs a few hundred
 tokens of injected context, once, instead of a directory walk and several
 exploratory reads, every time.
+
+---
+
+## Maps name the code they depend on, read from the code
+
+Every link between maps used to exist only if an agent wrote it. steroidd's
+graph on 2026-12-24 held 163 maps and 1,541 edges, all written by sessions,
+and only 3 of them crossed into another map. The related-maps section
+(above) finds maps that share members, which is still a fact about what
+sessions chose to record.
+
+### Do sessions follow cross-map links at all?
+
+Since related maps shipped on 2026-12-15, 86 `touchpoints` calls opened a
+map that listed related maps, in 34 sessions, naming 198 maps in all. 10 of
+those names were then opened in the same session, by 7 sessions: about 5% of
+names shown, 12% of maps opened. So sessions do follow these pointers
+sometimes, and mostly ignore them. That argued for a small, hard-capped
+section rather than a second map.
+
+(The same log holds 8 `touchpoints` events from `/var/folders/.../Test...`
+roots: some tests in `mcp/` write to the real `~/.rts/events.jsonl`. They do
+not change the numbers above, which are all steroidd and hangout.)
+
+### What was built
+
+An opened map now ends, after "Related maps", with up to five lines:
+
+```
+Code links (read from the code, not saved by a session; call touchpoints with a map name to open it):
+  comments panel: it uses Comment::HostingPages
+  renamable core moats heading: this map uses ReportStrengthsAndMoatsItem, CustomReportPage::StrengthsAndMoats; it uses ReportPage::CommentTargets
+  table cell icon placement: this map uses GridColumn, GridCell
+  in no map, used by this map: ValueDimension::Elements, +18
+  in no map, uses this map: app/models/concerns/report/sidebar_counts.rb, +7 files
+```
+
+"this map uses X" means a file of the opened map names class X, which lives
+in that other map; "it uses Y" means a file of the other map names class Y
+from this one. The last two lines cover code no map holds: the classes this
+map leans on, and the files that lean on it (its callers).
+
+**How references are found.** Static references only. Each Ruby file, and
+the ERB views maps name, is scanned for constants (`Foo`, `Foo::Bar`,
+`::Foo`) with comments and string contents skipped and `#{...}`
+interpolation read as code, plus the class each `has_many`/`has_one`/
+`belongs_to` names (or its `class_name:`). A constant is resolved against
+the symbol index the way Ruby looks it up: the file's own namespaces first,
+then the top level; `Foo::MAX` names `Foo`. A class opened in several files
+resolves to the file Zeitwerk's naming convention picks, or to its only
+non-test file; a namespace module opened in two hundred files resolves to
+nothing rather than to a guess. Names a file opens itself are declarations,
+not references.
+
+**Where it is kept.** `code_refs(path, ref, origin)` in `graph.db`, every
+row with origin `code`, so derived links can never be mistaken for a
+session's edges. It is a cache, not memory: it is stamped with the symbol
+index it was resolved against and rebuilt whole when a newer index appears,
+and the opened map's own files are always scanned fresh from the reader's
+checkout, so an edit to them shows at once. `rts index` rebuilds it in its
+background run; a `touchpoints` call that finds it behind rebuilds it
+itself. Its tables are created on first use without bumping the graph's
+schema version, so an older `rts` sharing the same `graph.db` keeps working.
+
+**Keeping hubs out.** A class named from 150 or more files (34 classes in
+steroidd: Slacker in 1,011 files, ContentElement 934, Project 931,
+ApplicationService 812, User 508, ApplicationRecord 343) is ignored, and so
+is a file held by 8 or more maps, as in related maps. Each remaining
+reference from file f to class c counts 1/sqrt(in(c) × out(f)), where in(c)
+is how many files name c and out(f) how many classes f names, so a registry
+naming forty classes says less than a service naming two; a test file's
+reference counts half; and a file several maps hold splits its weight
+between them. A map link must weigh 0.1 or more (the median link weighs
+0.05, a quarter weigh 0.14 or more; samples on either side put the useful
+ones above it), and a map already listed under "Related maps" is not
+repeated.
+
+**Budget.** At most 3 map lines and 2 lines for unmapped code, each line at
+most 150 characters (two class names a side, one when two would run long),
+and the whole section at most 700 characters, enforced. An opened map was
+2.4k to 8.3k characters in the event log (median 5.3k).
+
+**Logging.** A `touchpoints` event now also carries `code_links_shown` (the
+maps named in the section), `followed_code_link` (set when this call opened
+a map an earlier call in the session named there, counted like
+`followed_related` but separately), `code_files_scanned` (files read to
+rebuild the cache for this call; 0 when it was current) and `elapsed_ms`.
+To count them:
+
+```
+jq -s '[.[] | select(.tool == "touchpoints")] | {maps_with_code_links: map(select(.code_links_shown)) | length, code_links_shown: (map(.code_links_shown // [] | length) | add // 0), followed: map(select(.followed_code_link)) | length, cold_calls: map(select(.code_files_scanned)) | length}' ~/.rts/events.jsonl
+```
+
+### Measured on a copy of steroidd's .rts
+
+- **Cache:** 11,197 files read; 9,682 name at least one project class;
+  37,592 (file, class) rows over 4,305 classes. A full rebuild took 0.41 to
+  0.44 s in three runs (0.56 to 0.65 s on a busier machine).
+- **Latency:** a warm `touchpoints` on a map went from 1.5 ms to 6.9 ms at
+  the median and from 1.9 ms to 11.5 ms at p90, over all 163 maps. A cold
+  one (cache behind the index) adds the rebuild above, once per reindex,
+  and only if `rts index` did not do it first.
+- **Coverage:** every one of the 163 maps gains the section. 155 name at
+  least one other map; 28 of the 33 maps that list no related maps now name
+  at least one. 439 map lines over 378 distinct pairs of maps, against the
+  3 edges sessions had written across maps. Before the related-maps
+  de-duplication and the line caps, 2,226 map links weigh 0.1 or more.
+- **Agreement:** of the 302 related-map listings (maps that share members),
+  219, or 72%, are also code-linked at weight 0.1 or more. The code mostly
+  confirms what sessions recorded, and adds links they never wrote.
+- **Size:** answers for opened maps went from a mean of 4,319 to 4,838
+  characters (+12%), median 4,244 to 4,781. Samples: world map engine
+  3,819 to 4,009; html board templates 4,682 to 5,295; board print font
+  5,031 to 5,610; board change log 4,960 to 5,501; infrastructure footprint
+  map board 8,168 to 8,671.
+
+### Co-change was measured and not built
+
+`git log --no-merges -n 1000 --name-only` on steroidd's `dev` (back to
+2026-11-18) takes 0.12 s, so cost was not the obstacle. Skipping 82 commits
+that touch over 40 files, 1,712 pairs of maps changed together three or
+more times. 679 of those are code-linked and 91 share members; 1,016 are
+neither. The strongest of those 1,016 all pair "html board templates" or
+"board editor print-size parity" with whatever else was being built that
+month: co-change here measures where work happened, not what depends on
+what, and would need its own hub handling before it could be shown. Static
+references answered the question asked; co-change stays a possible later
+signal for files that hold no Ruby (prompts, stylesheets, JavaScript).
+
+### Limits
+
+- Ruby and ERB only. JavaScript and TypeScript imports, YAML prompts,
+  stylesheets and assets link to nothing, though maps hold them. ERB views
+  no map names are not scanned, so a view that calls a map's class shows as
+  a caller only if some map holds it.
+- The scanner is not a parser. Metaprogramming (`constantize`, `send`,
+  classes named in strings other than `class_name:`) is invisible; a
+  constant inside a heredoc counts if it names a real class.
+- Other files' references are as fresh as the last index; only the opened
+  map's own files are read live. A worktree session sees the main
+  checkout's references for every file but its map's own.
+- Directory members own the files below them, but their files are not
+  scanned as the map's own.
+- The weights, the 0.1 floor and the 150-file hub line were tuned by reading
+  samples from one codebase, not against sessions. Whether sessions follow
+  these links is what `followed_code_link` is for; nothing is known yet.
+- `rts index` gained a step (`main.go`, `pruneGraph`) that reloads the
+  symbols it just wrote, about 0.1 s, to stamp the cache with what the MCP
+  server will load.
+
+## Bash reads that slipped past the hook
+
+This section replaces the description in *The Bash hook is a heuristic and can
+be bypassed* above. That description is about the old hook.
+
+The old hook checked only the first word of each `|`, `;`, `&&` or `||`
+segment. If that word was `cat`, `head`, `tail`, `sed`, `awk`, `nl`, `less`,
+`more`, `bat` or `view`, and any other word in the segment resolved under the
+session's cwd, it denied the command. It never looked at `grep`, `rg` or
+`git grep`. It ignored newlines and `$(...)`, and it resolved every relative
+word against the session's cwd, even after a `cd` somewhere else.
+
+### What the transcripts show
+
+The corpus is every Bash `tool_use` in the 29 steroidd transcripts under
+`~/.claude/projects/` (main checkout, six worktrees and their subagents),
+dated 2026-11-07 to 2026-12-24: 3,724 commands, 2,528 of them between
+2026-11-15 and 2026-12-15. The tool result after each call shows whether the
+hook denied it. The old hook's code, replayed over the corpus, agrees with
+those results on 3,722 of the 3,724 commands.
+
+A "code read" here is a command that prints project source: a read, or a
+search that prints matching lines, of a file in the checkout, the main
+checkout or a sibling worktree. Logs, `tmp/`, `vendor/`, `node_modules/`,
+`docs/`, dot directories, Markdown and text files do not count. Neither does
+anything that prints only a count, a file list or history. The corpus has
+523 code reads, 344 of them in the month window. The old hook denied 36 of
+the 523 (19 in the window), so 487 got through (325 in the window). That
+fits the estimate of about 360 bypasses.
+
+The bypasses were almost all searches and script reads, which the old hook
+never examined, not the `cat` and `sed -n` it was written for. The table
+counts the commands that print code by what printed it. A command with two
+shapes is counted under both.
+
+| Shape | Only inspection | Also edits or runs something |
+|---|---|---|
+| `grep` (including `command grep`, `/usr/bin/grep`) | 146 | 56 |
+| `rg` | 89 | 22 |
+| `git grep` on the working tree | 43 | 31 |
+| `rtk proxy git grep` | 18 | 5 |
+| `python3 -c "...open('app/...')..."` | 51 | 3 |
+| `python3 - <<EOF` reading a source file | 46 | 10 |
+| `rtk proxy grep` / `rtk grep` | 8 | 1 |
+| `ruby -e 'File.read(...)'` | 4 | 0 |
+| `rtk proxy sed -n`, `rtk proxy cat` | 2 | 1 |
+
+These shapes overlap with the ones above. Of the 365 inspection-only
+commands, 299 are pipelines and 274 are compound (`;`, `&&` or several
+lines). 58 use a glob or brace path, 29 loop with `for f in ...; do ...
+"$f"`, and 15 start with `cd dir &&`. Four use command substitution, two use
+a here-string, and one uses an absolute path into a worktree.
+
+The old hook also made many false denials. It denied 229 commands on replay,
+and only 36 of them printed code. The other 193 were false positives:
+
+- 52 `cd`'d into another repo first, such as `~/Development/virtual-me`.
+- 41 read logs or `tmp/`.
+- 29 were `cat > file <<EOF` writes.
+- 23 had an option value taken for a path. `tail -n 60` counted as a read of a
+  file named `60`, and `head -c 6000` as a read of `6000`.
+- 48 more were other non-code reads: home dotfiles, `~/.virtual-me`,
+  `git show rev:path | sed -n`, and `sed -n 1,5p` applied to an `ls` listing.
+
+### What the hook does now
+
+`hook/shell.go` now parses the command line. It handles quotes, escapes,
+pipes, lists, newlines, redirections, heredocs, here-strings, and command and
+process substitution. `hook/bashread.go` then classifies each simple command:
+
+- It follows `cd`, `git -C`, variable assignments, `export` and `for` loop
+  variables.
+- It strips wrappers: `command`, `env`, `timeout`, `rtk`, `rtk proxy`,
+  `xargs`, a leading backslash and absolute binary paths.
+- It parses the options of each reader and search tool, so the pattern and
+  option values are not taken for paths.
+
+A command line is denied only when every part of it is inspection and at
+least one part prints project code. Inspection means reads, searches,
+listings, echoes, read-only git, and scripts that neither write nor spawn
+anything. A search is denied with a short pointer to `search_text`,
+`find_symbol` and `view_file` with offset and limit. A read gets the existing
+`view_file` message.
+
+On the corpus, the new hook denies 389 of the 523 code reads (74%, against 7%
+before). That covers 365 of the 487 bypasses (75%) and 24 of the old hook's
+36 catches. In the month window it denies 274 of 344 (80%), which covers 262
+of the 325 bypasses. Every one of the 389 denials prints project code. None of
+the old hook's 193 false positives is denied any more.
+
+### What is deliberately allowed
+
+- **A code read in a command that also edits, writes or runs something.**
+  This covers 122 commands, for example `sed -i ... && grep -n ... file`, a
+  Python script that reads and writes a file, `bin/rails test ...; grep ...`,
+  a `> file` redirect and `rubocop`. Denying the read would also deny the edit
+  or the test run. This also stops denying 12 commands that the old hook
+  caught.
+- **Listings.** 92 `ls`/`find` listings and 54 `grep -l`/`rg -l`/`-c`
+  commands, which print only file names or counts. `find -exec cat` and
+  `| xargs grep` after a listing of code are still denied. Whether plain
+  listings should point to `list_directory` is still open.
+- **History.** 44 `git show rev:path` and 29 `git grep` on a revision.
+  `git diff`, `git log -p` and `git blame` are also allowed. RTS cannot read a
+  past revision.
+- **Non-code and other places.** Logs, `tmp/`, scratchpads, `vendor/`,
+  `node_modules/`, `docs/`, dot directories, `.md`/`.txt`/`.log` files, other
+  repos, and paths the hook cannot resolve, such as an unknown variable or a
+  `cd` to an unknown place.
+- **Commands it does not recognize, and script files.** Rails runner, bundle,
+  `python3 script.py` and the like. Their reads are invisible to the hook.
+
+### False-positive review
+
+I reviewed the new denials in four rounds and fixed each cause I found.
+
+1. A first pass over 85 new denials found six false positives. All were
+   Python scripts with a regex or bare file name in a string literal that
+   was taken for a path. A literal now counts as a path only if it has a
+   directory part and its first directory exists.
+2. A random sample of 40 had one false positive. A `for` variable was
+   expanded inside a `python3 -c` body, which split the body into extra
+   arguments.
+3. A second sample of 40 had one false positive. A `~/...` literal pointing
+   to another repo was resolved as if it were inside the project.
+4. A third sample of 40 had no false positives. The closest call was a Python
+   dry run of string replacements that prints a code excerpt and writes
+   nothing. That is a read.
+
+### What is not verified
+
+- The replay calls the decision function. It does not run the installed
+  binary under Claude Code.
+- The rtk hook may rewrite a command before or alongside this one. The
+  transcripts show commands as Claude wrote them, and that is what the replay
+  uses.
+- Bare names and `git grep` paths are checked against the files on disk
+  today. Two worktrees in the corpus are gone, so a few of their commands
+  replay as allowed.
+- Reads through `bin/rails runner`, through script files, and through
+  `while read f` loops remain invisible to the hook.
+
+## Why find_symbol still missed, and what is left
+
+The event log holds 1,000 `find_symbol` calls made in steroidd (main checkout
+and its worktrees) since 2026-09-09. Before 2026-12-15 14:00 (+07:00), when PR
+#15/#16 went in, 80 of 938 missed: 8.5%, falling month by month (September
+10.4%, October 12.7%, November 8.1%, December 4.4%). From then to 2026-12-24,
+1 of 62 missed (1.6%, 26 sessions): `Schematist`, a gem's class.
+
+Each of the 66 distinct missed names was checked against steroidd's history:
+whether `dev` defined it when it was asked for, whether a branch did, and
+whether the current code does.
+
+| Cause | Names | Misses |
+|---|---:|---:|
+| **Fixed now** | | |
+| A gem's class (Schematist, Positioning, RubyUI::HoverCard) | 3 | 12 |
+| An association (`has_many :included_report_chapters`) | 4 | 4 |
+| A `Data.define` constant (`Value`, `Dataset`, `Pdf::RenderedHtml`) | 3 | 3 |
+| A name used only as a namespace (`class Pdf::PriorityCard::Component`) | 2 | 2 |
+| `attr_accessor :lookup_only` | 1 | 1 |
+| Owner and member (`ReportChapter#to_markdown`) | 1 | 1 |
+| A Stimulus controller (`AutogrowController`) | 1 | 1 |
+| A column from db/schema.rb (`html_slide`) | 1 | 1 |
+| **Already answered by today's index (timing)** | | |
+| On a branch then, merged since | 15 | 18 |
+| On `dev` then, but not yet in the index | 8 | 8 |
+| Not indexed then (an alias, a `Data.define`, a column), defined plainly since | 3 | 5 |
+| **Still missing: nothing by that name exists** | | |
+| Removed or renamed since (`HtmlGenerator`, `BoardParts::ConversionPass`) | 8 | 9 |
+| A wrong form of a real name (`VisualizationVersion::Recorder`, `Proofread`) | 9 | 9 |
+| A route helper (`project_phase_workshop`) | 1 | 1 |
+| A guess with nothing near it (`ProjectAlias`, `LikeC4`) | 6 | 6 |
+
+The timing rows are the misses the refresh, the reindex on a stale miss and
+the worktree fallback already deal with. Ruby-side parser gaps, gems and the
+query's shape caused the rest that could be fixed.
+
+### What changed
+
+- **The Ruby parser lost its place in 14% of files.** An endless method
+  (`def label = "x"`), a one-line `class Error < StandardError; end`,
+  `private def`, `class << self`, `x = if ...`, and an `end` or `if` inside a
+  heredoc each moved the nesting count without the matching move, and every
+  symbol after it was filed under the wrong class. 1,564 of steroidd's 10,899
+  Ruby files ended the parse unbalanced; now 10 do (a `%w[...]` word list
+  spanning lines, a heredoc opened inside a string). Containers are also full
+  names now (`Projects::Reports`, not `Reports`), and defs in `class << self`
+  and `class_methods do` are class methods.
+- **The index records what Rails and metaprogramming define**: associations,
+  `attr_*` and `attribute`, `delegate` (with its prefix), `alias_method` and
+  `alias`, `define_method(:literal)`, CamelCase constants (`Data.define`,
+  `Struct.new` and `Class.new` as classes, whose `do` block is their body, and
+  `Foo = Other::Class` as an alias), db/schema.rb columns under their table,
+  and a Stimulus `export default class extends Controller` under the name its
+  file gives it.
+- **The query reads more shapes**: `Owner#member` and `Owner.member` (also a
+  member defined in a concern namespaced under the owner), a name that only
+  ever appears as a namespace (answered with up to 10 classes inside it), and
+  letter case (`HTMLGenerator`) between names of the same sort only, so
+  `Proofread` is not answered with a method `proofread`. Stand-ins never hide
+  a real definition: a column answers only when nothing else has the name, and
+  a constant alias or a Stimulus controller follows the classes the looser
+  tiers find (`ProofreadsController` gives the Rails controller, then the
+  Stimulus one).
+- **A gem's class is looked up in the gem.** On a miss whose first segment
+  names a gem in Gemfile.lock (`Schematist` is schematist, `RubyUI` is
+  ruby_ui), the installed gem is found in vendor/bundle, the version managers'
+  Ruby installs (the project's .ruby-version first) or the system gem
+  directories, its lib/ and app/ are parsed once per process, and the answer
+  gives absolute paths under "from the gem schematist 1.1.0". A locked gem
+  that is not installed is named in the miss. Logged with `"source":"gem"`.
+- **A miss names the nearest definitions with their lines**, at most 5, in
+  place of a bare list of names: the same name under another namespace first
+  (ranked by how much of the namespace it shares: `VisualizationSource::Recorder`
+  for `VisualizationVersion::Recorder`), then a longer or shorter form
+  (`Proofreader` for `Proofread`), then a typo, ignoring case, underscores and
+  a trailing `?`/`!`. With nothing near, it says so and names search_text.
+  Miss answers average 504 chars against 265 before; the old list cost a
+  second lookup to get a path.
+- **Events carry `match`**, the tier a hit came from, so the log can now show
+  which of these looser tiers earn their keep.
+- **An old index is rebuilt.** `IndexVersion` (now 2) is stamped into
+  fingerprints.json; one without it reads as `ErrIndexOutdated`, which the
+  SessionStart hook already treats like missing fingerprints (it spawns
+  `rts index`), and a find_symbol miss now reindexes on it as on drift.
+
+### Replay
+
+Every historically missed name, looked up against an index of today's
+steroidd built into a temp directory: the old code finds 26 of the 66, the
+new 42 (16 more, 3 of them in gems). The 24 left name nothing defined in the
+current code. For 5 of the 9 wrong forms the miss answer's first line is the
+name that exists (`VisualizationSource::Recorder`, `Proofreader`,
+`mark_proofread`, `Mcp::TimelineEvents`, `CustomReportPage::ValueCreation`);
+for the others it is lower in the five, or the intent is unclear. Weighted by misses: of the 81 misses since 2026-09-09, 25 would
+still miss today, all of them names that do not exist.
+
+The 698 distinct names ever looked up were replayed too: the old code finds
+636, the new 649, and no name it found is lost. 35 answers changed, nearly all
+by a row or two more (an attribute or delegate of the same name); one lost a
+false row, a class inside a test's heredoc.
+
+### Size and speed
+
+On steroidd: 92,909 symbols become 100,386 (+8.0%; 3,413 columns, 1,447
+associations, 1,020 aliases, 720 attributes, 382 delegates, some 1,200 more
+classes); symbols.json grows from 18.04 to 19.63 MB (+8.8%) and loads in
+about 110 ms. A warm build takes 0.70 to 0.74 s against 0.78 s before: lines
+are dispatched on their first word before any pattern runs, and scripts are
+no longer parsed as Ruby first. A miss now costs about 30 ms for the looser
+tiers and the nearest names, plus 30 to 110 ms the first time a gem is parsed.
+
+### Limits
+
+- Names the index cannot see remain misses: route helpers, enum methods,
+  `define_method` with an interpolated name, `delegate_missing_to`, a
+  `Data.define` written with braces.
+- The gem lookup matches the gem's name to the constant's first segment; a
+  gem whose namespace differs (actionpack's ActionController) is not found,
+  nor a git-sourced gem under bundler/gems.
+- The brief's message for a rebuild still says the index has no
+  fingerprints when it was in fact built by an older rts; the rebuild itself
+  is right.
+- The mcp tests that do not set HOME (graph_test.go among them) write their
+  events into the real ~/.rts/events.jsonl: some 1,800 events sit there under
+  temporary-directory roots, this work's own test runs included. They do not
+  skew per-project numbers, but they inflate the log.

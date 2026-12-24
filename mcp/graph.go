@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"rts/graph"
 	"rts/index"
@@ -135,6 +137,7 @@ func handleTouchpoints(args map[string]json.RawMessage, id json.RawMessage, root
 		sendError(id, err.Error())
 		return
 	}
+	start := time.Now()
 
 	depth := 1
 	if raw, ok := args["depth"]; ok {
@@ -162,12 +165,62 @@ func handleTouchpoints(args map[string]json.RawMessage, id json.RawMessage, root
 	}
 
 	logger.Log(Event{
-		Tool:            "touchpoints",
-		Name:            name,
-		ResponseChars:   len(text),
-		RelatedShown:    shown.Related,
-		FollowedRelated: logger.followTouchpoints(name, shown),
+		Tool:             "touchpoints",
+		Name:             name,
+		ResponseChars:    len(text),
+		RelatedShown:     shown.Related,
+		FollowedRelated:  logger.followTouchpoints(name, shown),
+		CodeLinksShown:   shown.CodeLinks,
+		FollowedCodeLink: codeFollowsOf(logger).follow(logger, name, shown),
+		CodeFilesScanned: shown.CodeScanned,
+		ElapsedMs:        int(time.Since(start).Milliseconds()),
 	})
 
 	sendText(id, text)
+}
+
+// codeFollows follows the "Code links" section through a session the way
+// EventLogger.followTouchpoints follows "Related maps", kept apart so each
+// section's pointers are counted on their own. It is keyed by the session's
+// logger: Serve makes one per server process, and one process is one
+// session.
+var codeFollows sync.Map // *EventLogger -> *linkFollows
+
+func codeFollowsOf(logger *EventLogger) *linkFollows {
+	l, _ := codeFollows.LoadOrStore(logger, &linkFollows{})
+	return l.(*linkFollows)
+}
+
+type linkFollows struct {
+	mu        sync.Mutex
+	asked     map[string]bool
+	pointedAt map[string]string
+}
+
+// follow notes a touchpoints call that asked for query and was answered
+// with shown, and returns the map whose code links named query earlier in
+// this session, or "". As with related maps, only the first ask after a map
+// is named counts, and a map asked for before it was named never does.
+func (l *linkFollows) follow(logger *EventLogger, query string, shown graph.Shown) string {
+	if logger.disabled {
+		return ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.asked == nil {
+		l.asked = map[string]bool{}
+		l.pointedAt = map[string]string{}
+	}
+
+	key := foldName(query)
+	from := l.pointedAt[key]
+	delete(l.pointedAt, key)
+	l.asked[key] = true
+
+	for _, name := range shown.CodeLinks {
+		if k := foldName(name); !l.asked[k] {
+			l.pointedAt[k] = shown.Map
+		}
+	}
+	return from
 }

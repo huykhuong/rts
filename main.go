@@ -226,6 +226,17 @@ func pruneGraph(root string, symbols []index.Symbol) {
 	} else if n > 0 {
 		fmt.Fprintf(os.Stderr, "[rts index] feature graph: recorded the branch of %d map(s) saved before branches were\n", n)
 	}
+
+	// The code links touchpoints shows are read from a cache stamped with
+	// the index it was built against. Rebuilding it here, in the background
+	// run, spares the next touchpoints call the half second it takes. It is
+	// stamped from symbols.json as written, which is what the MCP server
+	// will load.
+	if idx, err := index.Load(root); err == nil {
+		if _, err := graph.RefreshCodeRefs(db, root, idx); err != nil {
+			fmt.Fprintf(os.Stderr, "[rts index] could not refresh code links: %v\n", err)
+		}
+	}
 }
 
 func runGraph(args []string) {

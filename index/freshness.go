@@ -28,6 +28,7 @@ package index
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io/fs"
@@ -44,6 +45,7 @@ const FingerprintVersion = 1
 // Fingerprints is the content hash of every file the index was built from.
 type Fingerprints struct {
 	Version     int               `json:"version"`
+	Index       int               `json:"index_version"` // IndexVersion of the index built alongside
 	GeneratedAt time.Time         `json:"generated_at"`
 	Files       map[string]string `json:"files"` // relative path -> content hash
 }
@@ -164,6 +166,7 @@ func fingerprint(data []byte) string {
 func BuildFingerprints(projectRoot string) (*Fingerprints, error) {
 	fp := &Fingerprints{
 		Version:     FingerprintVersion,
+		Index:       IndexVersion,
 		GeneratedAt: time.Now().UTC(),
 		Files:       map[string]string{},
 	}
@@ -239,9 +242,18 @@ func LoadFingerprints(projectRoot string) (*Fingerprints, error) {
 	if fp.Version != FingerprintVersion {
 		return nil, fmt.Errorf("%s was written by a different rts version", path)
 	}
+	if fp.Index != IndexVersion {
+		return nil, ErrIndexOutdated
+	}
 
 	return &fp, nil
 }
+
+// ErrIndexOutdated is LoadFingerprints' answer for an index built by an rts
+// whose parsers recorded less (see IndexVersion). Every caller that cannot
+// check freshness rebuilds, or says a rebuild is due, so an existing .rts is
+// upgraded by the next session start or find_symbol miss.
+var ErrIndexOutdated = errors.New("the symbol index was built by an older rts and is being rebuilt")
 
 // CheckDrift compares the code on disk against what the index was built from.
 //

@@ -9,6 +9,17 @@ import (
 	"time"
 )
 
+// IndexVersion is bumped whenever the parsers change what they record, so an
+// index built by older rules is rebuilt rather than trusted: the fingerprints
+// beside it carry the version they were taken with (Fingerprints.Index), and
+// a mismatch reads as ErrIndexOutdated wherever freshness is checked.
+//
+// 2: Ruby containers are full names (Projects::Reports, not Reports), and the
+// index adds associations, attributes, delegates, aliases, define_method,
+// CamelCase constants (Data.define, Struct.new), db/schema.rb columns and
+// named Stimulus controllers.
+const IndexVersion = 2
+
 type IndexFile struct {
 	Version     int       `json:"version"`
 	GeneratedAt time.Time `json:"generated_at"`
@@ -68,9 +79,11 @@ func BuildIndex(projectRoot string) ([]Symbol, error) {
 			relPath = path
 		}
 
-		symbols := ParseFile(relPath, source)
+		var symbols []Symbol
 		if IsScript(path) {
 			symbols = ParseTypeScript(relPath, source)
+		} else {
+			symbols = ParseFile(relPath, source)
 		}
 		all = append(all, symbols...)
 		filesIndexed++
@@ -94,7 +107,7 @@ func Write(projectRoot string, symbols []Symbol) error {
 	}
 
 	indexFile := IndexFile{
-		Version:     1,
+		Version:     IndexVersion,
 		GeneratedAt: time.Now().UTC(),
 		Symbols:     symbols,
 	}
