@@ -861,3 +861,152 @@ did not have to do." Do not quote a number for it. The claim RTS can defend is
 narrower and still worth making: the orientation now costs a few hundred
 tokens of injected context, once, instead of a directory walk and several
 exploratory reads, every time.
+
+---
+
+## Maps name the code they depend on, read from the code
+
+Every link between maps used to exist only if an agent wrote it. steroidd's
+graph on 2026-12-24 held 163 maps and 1,541 edges, all written by sessions,
+and only 3 of them crossed into another map. The related-maps section
+(above) finds maps that share members, which is still a fact about what
+sessions chose to record.
+
+### Do sessions follow cross-map links at all?
+
+Since related maps shipped on 2026-12-15, 86 `touchpoints` calls opened a
+map that listed related maps, in 34 sessions, naming 198 maps in all. 10 of
+those names were then opened in the same session, by 7 sessions: about 5% of
+names shown, 12% of maps opened. So sessions do follow these pointers
+sometimes, and mostly ignore them. That argued for a small, hard-capped
+section rather than a second map.
+
+(The same log holds 8 `touchpoints` events from `/var/folders/.../Test...`
+roots: some tests in `mcp/` write to the real `~/.rts/events.jsonl`. They do
+not change the numbers above, which are all steroidd and hangout.)
+
+### What was built
+
+An opened map now ends, after "Related maps", with up to five lines:
+
+```
+Code links (read from the code, not saved by a session; call touchpoints with a map name to open it):
+  comments panel: it uses Comment::HostingPages
+  renamable core moats heading: this map uses ReportStrengthsAndMoatsItem, CustomReportPage::StrengthsAndMoats; it uses ReportPage::CommentTargets
+  table cell icon placement: this map uses GridColumn, GridCell
+  in no map, used by this map: ValueDimension::Elements, +18
+  in no map, uses this map: app/models/concerns/report/sidebar_counts.rb, +7 files
+```
+
+"this map uses X" means a file of the opened map names class X, which lives
+in that other map; "it uses Y" means a file of the other map names class Y
+from this one. The last two lines cover code no map holds: the classes this
+map leans on, and the files that lean on it (its callers).
+
+**How references are found.** Static references only. Each Ruby file, and
+the ERB views maps name, is scanned for constants (`Foo`, `Foo::Bar`,
+`::Foo`) with comments and string contents skipped and `#{...}`
+interpolation read as code, plus the class each `has_many`/`has_one`/
+`belongs_to` names (or its `class_name:`). A constant is resolved against
+the symbol index the way Ruby looks it up: the file's own namespaces first,
+then the top level; `Foo::MAX` names `Foo`. A class opened in several files
+resolves to the file Zeitwerk's naming convention picks, or to its only
+non-test file; a namespace module opened in two hundred files resolves to
+nothing rather than to a guess. Names a file opens itself are declarations,
+not references.
+
+**Where it is kept.** `code_refs(path, ref, origin)` in `graph.db`, every
+row with origin `code`, so derived links can never be mistaken for a
+session's edges. It is a cache, not memory: it is stamped with the symbol
+index it was resolved against and rebuilt whole when a newer index appears,
+and the opened map's own files are always scanned fresh from the reader's
+checkout, so an edit to them shows at once. `rts index` rebuilds it in its
+background run; a `touchpoints` call that finds it behind rebuilds it
+itself. Its tables are created on first use without bumping the graph's
+schema version, so an older `rts` sharing the same `graph.db` keeps working.
+
+**Keeping hubs out.** A class named from 150 or more files (34 classes in
+steroidd: Slacker in 1,011 files, ContentElement 934, Project 931,
+ApplicationService 812, User 508, ApplicationRecord 343) is ignored, and so
+is a file held by 8 or more maps, as in related maps. Each remaining
+reference from file f to class c counts 1/sqrt(in(c) × out(f)), where in(c)
+is how many files name c and out(f) how many classes f names, so a registry
+naming forty classes says less than a service naming two; a test file's
+reference counts half; and a file several maps hold splits its weight
+between them. A map link must weigh 0.1 or more (the median link weighs
+0.05, a quarter weigh 0.14 or more; samples on either side put the useful
+ones above it), and a map already listed under "Related maps" is not
+repeated.
+
+**Budget.** At most 3 map lines and 2 lines for unmapped code, each line at
+most 150 characters (two class names a side, one when two would run long),
+and the whole section at most 700 characters, enforced. An opened map was
+2.4k to 8.3k characters in the event log (median 5.3k).
+
+**Logging.** A `touchpoints` event now also carries `code_links_shown` (the
+maps named in the section), `followed_code_link` (set when this call opened
+a map an earlier call in the session named there, counted like
+`followed_related` but separately), `code_files_scanned` (files read to
+rebuild the cache for this call; 0 when it was current) and `elapsed_ms`.
+To count them:
+
+```
+jq -s '[.[] | select(.tool == "touchpoints")] | {maps_with_code_links: map(select(.code_links_shown)) | length, code_links_shown: (map(.code_links_shown // [] | length) | add // 0), followed: map(select(.followed_code_link)) | length, cold_calls: map(select(.code_files_scanned)) | length}' ~/.rts/events.jsonl
+```
+
+### Measured on a copy of steroidd's .rts
+
+- **Cache:** 11,197 files read; 9,682 name at least one project class;
+  37,592 (file, class) rows over 4,305 classes. A full rebuild took 0.41 to
+  0.44 s in three runs (0.56 to 0.65 s on a busier machine).
+- **Latency:** a warm `touchpoints` on a map went from 1.5 ms to 6.9 ms at
+  the median and from 1.9 ms to 11.5 ms at p90, over all 163 maps. A cold
+  one (cache behind the index) adds the rebuild above, once per reindex,
+  and only if `rts index` did not do it first.
+- **Coverage:** every one of the 163 maps gains the section. 155 name at
+  least one other map; 28 of the 33 maps that list no related maps now name
+  at least one. 439 map lines over 378 distinct pairs of maps, against the
+  3 edges sessions had written across maps. Before the related-maps
+  de-duplication and the line caps, 2,226 map links weigh 0.1 or more.
+- **Agreement:** of the 302 related-map listings (maps that share members),
+  219, or 72%, are also code-linked at weight 0.1 or more. The code mostly
+  confirms what sessions recorded, and adds links they never wrote.
+- **Size:** answers for opened maps went from a mean of 4,319 to 4,838
+  characters (+12%), median 4,244 to 4,781. Samples: world map engine
+  3,819 to 4,009; html board templates 4,682 to 5,295; board print font
+  5,031 to 5,610; board change log 4,960 to 5,501; infrastructure footprint
+  map board 8,168 to 8,671.
+
+### Co-change was measured and not built
+
+`git log --no-merges -n 1000 --name-only` on steroidd's `dev` (back to
+2026-11-18) takes 0.12 s, so cost was not the obstacle. Skipping 82 commits
+that touch over 40 files, 1,712 pairs of maps changed together three or
+more times. 679 of those are code-linked and 91 share members; 1,016 are
+neither. The strongest of those 1,016 all pair "html board templates" or
+"board editor print-size parity" with whatever else was being built that
+month: co-change here measures where work happened, not what depends on
+what, and would need its own hub handling before it could be shown. Static
+references answered the question asked; co-change stays a possible later
+signal for files that hold no Ruby (prompts, stylesheets, JavaScript).
+
+### Limits
+
+- Ruby and ERB only. JavaScript and TypeScript imports, YAML prompts,
+  stylesheets and assets link to nothing, though maps hold them. ERB views
+  no map names are not scanned, so a view that calls a map's class shows as
+  a caller only if some map holds it.
+- The scanner is not a parser. Metaprogramming (`constantize`, `send`,
+  classes named in strings other than `class_name:`) is invisible; a
+  constant inside a heredoc counts if it names a real class.
+- Other files' references are as fresh as the last index; only the opened
+  map's own files are read live. A worktree session sees the main
+  checkout's references for every file but its map's own.
+- Directory members own the files below them, but their files are not
+  scanned as the map's own.
+- The weights, the 0.1 floor and the 150-file hub line were tuned by reading
+  samples from one codebase, not against sessions. Whether sessions follow
+  these links is what `followed_code_link` is for; nothing is known yet.
+- `rts index` gained a step (`main.go`, `pruneGraph`) that reloads the
+  symbols it just wrote, about 0.1 s, to stamp the cache with what the MCP
+  server will load.

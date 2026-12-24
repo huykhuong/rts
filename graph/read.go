@@ -176,6 +176,12 @@ func Touchpoints(db *sql.DB, projectRoot, checkout string, idx *index.IndexFile,
 type Shown struct {
 	Map     string
 	Related []string
+
+	// CodeLinks is the maps named in the "Code links" section, and
+	// CodeScanned how many files were read to rebuild the code reference
+	// cache for this answer (0 when it was current).
+	CodeLinks   []string
+	CodeScanned int
 }
 
 // TouchpointsShowing is Touchpoints that also returns what the answer
@@ -207,6 +213,12 @@ func TouchpointsShowing(db *sql.DB, projectRoot, checkout string, idx *index.Ind
 		shown := Shown{Map: f.Name}
 		for _, r := range related {
 			shown.Related = append(shown.Related, r.Name)
+		}
+		// Code links are an addition to the map, not part of it: when they
+		// cannot be worked out, the map is still answered without them.
+		if links, err := codeLinksFor(db, projectRoot, checkout, idx, f); err == nil {
+			shown.CodeLinks = renderCodeLinks(&buf, links, shown.Related)
+			shown.CodeScanned = links.Scanned
 		}
 		return buf.String(), shown, nil
 	}
