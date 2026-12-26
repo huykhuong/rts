@@ -393,6 +393,12 @@ type Filing struct {
 	// so an update that does not mention them keeps them.
 	Also    []string
 	SetAlso bool
+
+	// The categories CheckFiling resolved, by id, so Record files the map
+	// exactly where the check said rather than resolving a name again.
+	checked    bool
+	categoryID int64
+	alsoIDs    []int64
 }
 
 // CheckFiling returns what is wrong with where f is to be filed, every
@@ -454,12 +460,17 @@ func CheckFiling(db *sql.DB, f *Feature) ([]string, error) {
 		}
 	case !exists:
 		problems = append(problems, "this project files every map in a category: pass category, one of "+leaves)
+	case current == nil && len(filing.Also) > 0:
+		// Without a primary category the also-listings would be the map's
+		// only ones, and read back as if each were its own category.
+		problems = append(problems, fmt.Sprintf("%q is not filed yet, so also needs a category to go with it: pass category, one of %s", name, leaves))
 	}
 
 	if len(filing.Also) > MaxAlso {
 		problems = append(problems, fmt.Sprintf("%d also-listings; at most %d", len(filing.Also), MaxAlso))
 	}
 	seen := map[*Category]bool{}
+	var alsoIDs []int64
 	for i, ref := range filing.Also {
 		c := resolve("also", ref)
 		if c == nil {
@@ -473,18 +484,45 @@ func CheckFiling(db *sql.DB, f *Feature) ([]string, error) {
 		}
 		seen[c] = true
 		filing.Also[i] = c.Path()
+		alsoIDs = append(alsoIDs, c.id)
+	}
+	if len(problems) == 0 {
+		filing.checked, filing.alsoIDs = true, alsoIDs
+		filing.categoryID = 0
+		if strings.TrimSpace(filing.Category) != "" && primary != nil {
+			filing.categoryID = primary.id
+		}
 	}
 	return problems, nil
 }
 
-// applyFiling stores a checked filing for feature id inside Record's
-// transaction.
+// applyFiling stores a filing for feature id inside Record's transaction.
+// A filing CheckFiling passed carries the ids it resolved, and only their
+// existence is checked again: resolving its names a second time could pick
+// a different category than the check did.
 func applyFiling(tx *sql.Tx, id int64, filing Filing) error {
-	tree, _, err := loadCategories(tx)
+	tree, byID, err := loadCategories(tx)
 	if err != nil || tree == nil {
 		return err
 	}
+	resolved := map[string]int64{}
+	if filing.checked {
+		if filing.categoryID != 0 {
+			resolved[filing.Category] = filing.categoryID
+		}
+		for i, cid := range filing.alsoIDs {
+			if i < len(filing.Also) {
+				resolved[filing.Also[i]] = cid
+			}
+		}
+	}
 	idOf := func(path string) (int64, error) {
+		if cid, ok := resolved[path]; ok {
+			if c := byID[cid]; c != nil && c.Leaf() {
+				return cid, nil
+			}
+			return 0, fmt.Errorf("category %q is gone", path)
+		}
 		c, _ := tree.Find(path)
 		if c == nil || !c.Leaf() {
 			return 0, fmt.Errorf("category %q is gone", path)
@@ -686,6 +724,28 @@ func ImportCategories(db *sql.DB, cf *CategoryFile, dryRun bool) (ImportResult, 
 			}
 		}
 	}
+	// A name spelled like another category's "Category / Subcategory" path
+	// would make that path mean two categories wherever one is named.
+	paths := map[string]string{}
+	for _, c := range cf.Categories {
+		for _, s := range c.Subcategories {
+			if c.Name != "" && s.Name != "" {
+				p := c.Name + " / " + s.Name
+				paths[pathKey(p)] = p
+			}
+		}
+	}
+	for _, c := range cf.Categories {
+		if p, ok := paths[pathKey(c.Name)]; ok && c.Name != "" {
+			add("category %q is spelled like the path of %q; rename one", c.Name, p)
+		}
+		for _, s := range c.Subcategories {
+			if p, ok := paths[pathKey(s.Name)]; ok && s.Name != "" {
+				add("subcategory %q is spelled like the path of %q; rename one", c.Name+" / "+s.Name, p)
+			}
+		}
+	}
+
 	for _, k := range order {
 		if top[k] != nil || subcategoryNamed(cf, k) {
 			add("%q is the name of a map and of a category; rename one, so touchpoints can tell them apart", names[k])
@@ -840,6 +900,16 @@ func ImportCategories(db *sql.DB, cf *CategoryFile, dryRun bool) (ImportResult, 
 		}
 	}
 	return res, nil, tx.Commit()
+}
+
+// pathKey is a category path as Find compares it: case and the spaces
+// around each slash ignored.
+func pathKey(s string) string {
+	parts := strings.Split(strings.ToLower(clean(s)), "/")
+	for i, p := range parts {
+		parts[i] = strings.TrimSpace(p)
+	}
+	return strings.Join(parts, "/")
 }
 
 func subcategoryNamed(cf *CategoryFile, lower string) bool {

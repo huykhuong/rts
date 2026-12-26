@@ -492,3 +492,83 @@ func TestCategories_AddedToAnExistingGraphWithoutChangingItsVersion(t *testing.T
 		t.Errorf("user_version = %d: an older rts sharing this graph would refuse it", v)
 	}
 }
+
+func TestImportCategories_RefusesANameThatSpellsAnotherCategorysPath(t *testing.T) {
+	_, _, db := uncategorized(t)
+
+	clash := `{
+	  "categories": [
+	    {"name": "Boards", "description": "Drawn things.", "subcategories": [
+	      {"name": "Charts", "description": "Plots."}
+	    ]},
+	    {"name": "Boards / Charts", "description": "Reads like the subcategory's path."},
+	    {"name": "Billing", "description": "Money.", "subcategories": [
+	      {"name": "Boards / Charts", "description": "So does this."}
+	    ]}
+	  ],
+	  "assignments": {}
+	}`
+	_, problems, err := ImportCategories(db, parseCategories(t, clash), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(problems, "\n")
+	for _, want := range []string{
+		`category "Boards / Charts" is spelled like the path of "Boards / Charts"`,
+		`subcategory "Billing / Boards / Charts" is spelled like the path of "Boards / Charts"`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("problems do not include %q:\n%s", want, joined)
+		}
+	}
+}
+
+func TestRecord_FilesInTheCategoryTheCheckResolved(t *testing.T) {
+	root, idx, db := uncategorized(t)
+
+	// A tree import now refuses, written directly: a top-level category
+	// whose name is another's "Category / Subcategory" path.
+	for _, stmt := range []string{
+		"INSERT INTO categories (id, name, parent_id, description, ord) VALUES (1, 'A / B', NULL, 'Top-level.', 0)",
+		"INSERT INTO categories (id, name, parent_id, description, ord) VALUES (2, 'A', NULL, 'Parent.', 1)",
+		"INSERT INTO categories (id, name, parent_id, description, ord) VALUES (3, 'B', 2, 'The subcategory.', 0)",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f := Feature{Name: "coupons", Summary: "Coupons.", Members: []Member{{Ref: "app/billing/invoice.rb"}}, Filing: &Filing{Category: "B"}}
+	if problems, _ := CheckFiling(db, &f); len(problems) > 0 {
+		t.Fatal(problems)
+	}
+	saved(t, db, root, idx, f)
+
+	var got int64
+	if err := db.QueryRow("SELECT category_id FROM feature_categories WHERE listing = 'primary' AND feature_id = (SELECT id FROM features WHERE name = 'coupons')").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != 3 {
+		t.Errorf("the map was filed in category %d, want the subcategory B (3) the check resolved", got)
+	}
+}
+
+func TestCheckFiling_AnUnfiledMapNeedsACategoryWithItsAlsoListings(t *testing.T) {
+	root, idx, db := categorized(t)
+	fileMap(t, db, root, idx, "coupons", "app/billing/coupon.rb") // saved unfiled
+
+	f := Feature{Name: "coupons", Filing: &Filing{Also: []string{"Billing"}, SetAlso: true}}
+	problems, err := CheckFiling(db, &f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(problems, "\n"), "is not filed yet, so also needs a category to go with it: pass category") {
+		t.Errorf("also without a category on an unfiled map should be refused: %v", problems)
+	}
+
+	// Clearing them needs none.
+	f.Filing = &Filing{Also: []string{}, SetAlso: true}
+	if problems, _ := CheckFiling(db, &f); len(problems) > 0 {
+		t.Errorf("an empty also on an unfiled map should pass: %v", problems)
+	}
+}

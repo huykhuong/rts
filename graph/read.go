@@ -388,9 +388,11 @@ func searchText(db *sql.DB, query string, tree *Tree) (string, error) {
 	return buf.String(), nil
 }
 
-// weakHits reports whether a search found nothing, or nothing better than
-// maps that hold the words only in their files or notes: the best hit does
-// not have every word in its name or summary.
+// weakHits reports whether a search found nothing, or whether its best hit
+// scores under 3 a word, the weight of a word found in a summary: its words
+// were found mostly in member names and paths (2) or notes (1) rather than
+// its name (5) or summary (3). A name match can make up for a word found
+// only in files, so this is an average, not a rule about every word.
 func weakHits(hits []SearchHit, words int) bool {
 	return len(hits) == 0 || hits[0].score < 3*words
 }
