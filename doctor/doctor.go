@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"rts/index"
@@ -72,7 +73,7 @@ func Run(w io.Writer, buildTime string) {
 // passed in, which keeps the whole check suite testable without touching
 // the real environment.
 func collect(buildTime, projectRoot, home string, now time.Time) []check {
-	return []check{
+	checks := []check{
 		checkBuild(buildTime, now),
 		checkKillSwitch(),
 		checkRipgrep(),
@@ -80,9 +81,12 @@ func collect(buildTime, projectRoot, home string, now time.Time) []check {
 		checkMap(projectRoot, now),
 		checkInsights(projectRoot),
 		checkVoices(projectRoot),
-		checkLog(home),
-		checkRTSDir(home),
 	}
+	// Only a project that files its maps in categories has this line.
+	if c, ok := checkCategories(projectRoot); ok {
+		checks = append(checks, c)
+	}
+	return append(checks, checkLog(home), checkRTSDir(home))
 }
 
 // checkBuild reports the ldflags-injected build timestamp and how old it
@@ -358,7 +362,13 @@ func report(w io.Writer, checks []check) {
 
 	var passed, warned, failed int
 	for _, c := range checks {
-		fmt.Fprintf(w, "  [%s] %-*s  %s\n", c.status, width, c.name, c.detail)
+		// A detail with more to say than a line holds carries the rest on
+		// further lines, which are indented under it.
+		lines := strings.Split(c.detail, "\n")
+		fmt.Fprintf(w, "  [%s] %-*s  %s\n", c.status, width, c.name, lines[0])
+		for _, line := range lines[1:] {
+			fmt.Fprintf(w, "         %-*s  %s\n", width, "", line)
+		}
 		switch c.status {
 		case statusPass:
 			passed++

@@ -135,6 +135,9 @@ type FiledMap struct {
 	// Reason is why an import filed the map here, for export.
 	Reason string
 
+	// Aliases are the map's other names.
+	Aliases []string
+
 	ord int // an also-listing's place among the map's others
 }
 
@@ -298,6 +301,11 @@ func LoadTree(q querier) (*Tree, error) {
 		return nil, err
 	}
 
+	aliases, err := allAliases(q)
+	if err != nil {
+		return nil, err
+	}
+
 	rows, err := q.Query(`
 		SELECT f.name, f.summary, ifnull(fc.category_id, 0), ifnull(fc.listing, ''), ifnull(fc.reason, ''), ifnull(fc.ord, 0)
 		FROM features f LEFT JOIN feature_categories fc ON fc.feature_id = f.id
@@ -321,6 +329,7 @@ func LoadTree(q querier) (*Tree, error) {
 		if err := rows.Scan(&m.Name, &m.Summary, &catID, &kind, &m.Reason, &m.ord); err != nil {
 			return nil, err
 		}
+		m.Aliases = aliases[m.Name]
 		if !seen[m.Name] {
 			seen[m.Name] = true
 			tree.Total++
@@ -587,12 +596,14 @@ type CategorySpec struct {
 }
 
 // Assignment files one map: its category, and up to MaxAlso more it is
-// listed in.
+// listed in. Aliases, when present, replace the map's other names; absent,
+// they keep them, and [] clears them.
 type Assignment struct {
 	Category    string      `json:"category"`
 	Subcategory *string     `json:"subcategory"`
 	Also        []Placement `json:"also"`
 	Reason      string      `json:"reason,omitempty"`
+	Aliases     []string    `json:"aliases,omitempty"`
 }
 
 // Placement names a category, or a subcategory of one.
@@ -836,6 +847,10 @@ func ImportCategories(db *sql.DB, cf *CategoryFile, dryRun bool) (ImportResult, 
 			add("map %q has no assignment: file every map", names[k])
 		}
 	}
+	aliases, err := importAliases(tx, cf, features, add)
+	if err != nil {
+		return res, nil, err
+	}
 
 	if len(problems) > 0 {
 		return res, problems, nil
@@ -898,6 +913,9 @@ func ImportCategories(db *sql.DB, cf *CategoryFile, dryRun bool) (ImportResult, 
 				return res, nil, err
 			}
 		}
+	}
+	if err := storeImportedAliases(tx, aliases); err != nil {
+		return res, nil, err
 	}
 	return res, nil, tx.Commit()
 }
@@ -964,7 +982,7 @@ func ExportCategories(db *sql.DB) (*CategoryFile, error) {
 				continue
 			}
 			p := placement(leaf)
-			cf.Assignments[m.Name] = Assignment{Category: p.Category, Subcategory: p.Subcategory, Also: []Placement{}, Reason: m.Reason}
+			cf.Assignments[m.Name] = Assignment{Category: p.Category, Subcategory: p.Subcategory, Also: []Placement{}, Reason: m.Reason, Aliases: m.Aliases}
 		}
 	}
 	for name, ls := range also {

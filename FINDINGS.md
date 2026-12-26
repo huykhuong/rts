@@ -1573,3 +1573,88 @@ Once steroidd's tree is imported, compare per session over a few weeks:
   search (the first pick was wrong);
 - whether sessions that browse go on to explore less: fewer Explore agents
   and reads between the touchpoints call and the first edit.
+
+## Ranked word search, and maps that learn other names
+
+Three faults in `graph.Search`, seen on real queries: every query word had to
+match, so one stray word ("security one-pager maturity wheel" against the map
+"security one-pager wheel scores") found nothing; word forms matched one way
+only ("draft" found "drafting", "drafting" missed "draft"); and every word
+weighed the same, so "report" or "board", in dozens of maps, counted like
+"assignee".
+
+### What changed
+
+- **Weighted words.** Each word weighs `ln(1 + maps / maps holding it)`,
+  times where it is found: name or other name 5, summary 3, member names and
+  paths 2, notes 1, as before.
+- **Word forms both ways,** through a small suffix stemmer (a plural, then
+  one of -ing, -ed, -tion after a t, -ization, or a final e, Porter's rule for
+  when an e stays). The prefix match stays for cut-off words ("temp" finds
+  "template"). Every merge was checked against the words of steroidd's 163
+  maps, and the rules were narrowed until no two plain words merged: "bare"
+  stays apart from "bar", "state" from "stat", "theme" from "them",
+  "setting" from "set", "station" from "stat"; four -tion words and "paste"
+  that would merge with another word ("production" with "product") are
+  listed and never cut. Inflections that are also nouns still merge
+  ("meeting" with "meet", "findings" with "find").
+- **Partial hits.** Maps holding every word come first, as before. Maps that
+  lack some follow, under their own heading, each saying which words it
+  lacks. A partial hit must hold half the words; the rarest of them and half
+  the weight, or 70% of the weight without it; words found on average in
+  member names or better; at least one word that one map or at most 15% of
+  maps hold; and score 60% of the best hit. A word no map holds is left out
+  of the weights (it would otherwise sink every map) and listed as missing.
+  Ties go to the map with the shorter name. The answer format, the 8-hit cap
+  and the category names after a weak answer are kept; a partial best hit
+  now counts as weak.
+- **Other names.** `record_feature` takes `aliases` (added to what the map
+  has) and `remove_aliases`; sent with only `feature`, they change the other
+  names and leave the map alone, so adding one costs no resend. They live in
+  a `feature_aliases` table created on open (schema version still 5). An
+  other name is unique, and is no map's name and no category's, case
+  ignored (Unicode too, compared in Go rather than by SQLite's ASCII-only
+  NOCASE), and does not name code: a path, a class the index knows, or a
+  map's member or connection, which touchpoints must keep answering with the
+  maps it belongs to. A new map may not take another map's other name.
+  Sent with only `feature`, other names refuse any other map field rather
+  than drop it. An exact other
+  name opens the map ("Matched other name …"), word search counts it as the
+  name, an opened map lists them, `project_map` shows them, and `rts
+  categories export`/`import` carry them per assignment (an assignment
+  without the key keeps the map's, `[]` clears them).
+- **Learning from misses.** A session's `touchpoints` queries that found no
+  map or only weak or partial hits are kept in memory for the session. When
+  it saves a map, the reply lists the ones that do not now name something
+  exactly or name code, and says how to add those that mean this map as
+  other names. The queries it looked at are then forgotten, so a later save
+  lists only what was missed since. Nothing is added by itself.
+- **Logging.** A touchpoints `hit` opened by an other name carries
+  `alias_of` (the map); a `suggest` whose best hit is partial carries
+  `partial: true`; `record_feature` carries `aliases_added`, only the names
+  new to the map.
+
+### Measured offline
+
+From `~/.rts/events.jsonl`: steroidd touchpoints queries that were not a map
+name, category or class, paired with the map the same session opened by name
+or saved within its next three touchpoints/record_feature events, kept when
+query and map name share a word stem of four letters or more: 135 pairs.
+Both searches ran on steroidd's graph.db, opened read-only.
+
+| | old Search | new Search |
+|---|---|---|
+| paired map in top 3 | 103 (76%) | 106 (79%) |
+| paired map first | 83 (61%) | 89 (66%) |
+| paired queries with no hit | 6 | 2 |
+| all 285 distinct non-exact queries with no hit | 31 | 12 |
+
+19 queries went from no hit to some hit, 17 of them with partial hits only.
+Of the first 20 partial hits listed, 13 were the map meant or a plausible
+one and 7 were junk (e.g. "mcp oauth token" listing an MCP table map for the
+word "mcp"); before the 60% rule, 13 of 20 were junk. The top-3
+number moves little because these pairs already share a word with the map's
+name by construction, which is the case word search was good at; PR #20's
+blind test (48% top-3) measured the case it was not, and categories remain
+the answer there. Gains in top-1 came mostly from the shorter-name tie-break.
+A search over steroidd's 163 maps takes about 13 ms, against 6 ms before.

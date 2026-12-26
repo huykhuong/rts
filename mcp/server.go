@@ -108,6 +108,7 @@ const serverInstructions = "RTS keeps an index of this codebase and feature maps
 	"or a word or two about the task (e.g. 'capsule', 'pdf sizing'): if it is mapped, you get its files, how they connect " +
 	"and what earlier sessions found in one call; if not, it says so. When the session-start brief shows the maps filed by category, " +
 	"pick the category your task belongs in and call touchpoints with its name to list its maps, then with the map's name. " +
+	"A search that finds no map, or only partial matches, is worth remembering: when you then save a map with record_feature, give it the words you searched by that mean it as aliases. " +
 	"project_map gives the whole-project overview. " +
 	"Read files with view_file (offset/limit for part of a big file), outline a big one with view_bionic_skeleton, pull out one method with view_bionic_method, " +
 	"search with search_text and find a definition with find_symbol, in place of Read, cat, grep or sed. " +
@@ -305,7 +306,8 @@ func handleToolsList(id json.RawMessage) {
 			"Call this BEFORE sending an Explore agent or reading around to understand a feature: if an earlier session mapped it, this answers in a few hundred tokens. " +
 			"Pass a feature name (the mapped features are listed at session start and in project_map) or a class name; a class returns the features it belongs to and what it connects to. " +
 			"In a project whose maps are filed by category (the session-start brief then shows the category tree), pass a category name ('Billing', or 'Billing / Invoices' for a subcategory) to list its maps with a line on each, and pick the one your task is about by meaning. " +
-			"Not sure what a feature is called, or whether one is mapped? Pass a word or two about your task (e.g. 'capsule', 'pdf sizing'): it searches every map's name, summary, notes and files and lists the ones that match. " +
+			"A map's other names (aliases) open it like its name. " +
+			"Not sure what a feature is called, or whether one is mapped? Pass a word or two about your task (e.g. 'capsule', 'pdf sizing'): it searches every map's name, other names, summary, notes and files, rare words counting more than common ones and word forms matching ('drafting' finds 'draft'), and lists the maps that hold every word first, then partial matches marked with the words they lack. " +
 			"Unchanged members and their connections can be used as they are: the names were checked against the code when the map was saved. Members marked [changed] were edited since; confirm the connections around them before relying on them.",
 		InputSchema: InputSchema{
 			Type: "object",
@@ -332,6 +334,8 @@ func handleToolsList(id json.RawMessage) {
 			"Saving a feature name that already exists replaces that map (the old one is kept in history), so send the complete map as you now understand it, not just the new parts. " +
 			"Check the mapped features first (listed at session start and in project_map): a map that mostly repeats an existing feature under a new name is refused. " +
 			"When the project files its maps by category (the session-start brief shows the tree), a new map needs a category; an update keeps its current one unless you pass another. " +
+			"Give a map other names (aliases) for the words sessions use for it that are not its name, such as the words you first searched touchpoints with before you found or explored it; touchpoints then opens it by them. " +
+			"To change only a map's other names, send feature with aliases or remove_aliases and nothing else: the map is left as it is. " +
 			"Say in one line what you saved, after you save it.",
 		InputSchema: InputSchema{
 			Type: "object",
@@ -342,11 +346,11 @@ func handleToolsList(id json.RawMessage) {
 				},
 				"summary": {
 					Type:        "string",
-					Description: "One or two sentences: what the feature does for the user.",
+					Description: "One or two sentences: what the feature does for the user. Required for a map; leave it out, with members, when only changing other names.",
 				},
 				"members": {
 					Type:        "array",
-					Description: `The classes, modules and files that make up the feature, as objects: {"ref": "BoardTemplate", "role": "model"}. ref is a class/module name or a project-relative path (a view directory is fine); role is a word like model, controller, job, service, view, test.`,
+					Description: `The classes, modules and files that make up the feature, as objects: {"ref": "BoardTemplate", "role": "model"}. ref is a class/module name or a project-relative path (a view directory is fine); role is a word like model, controller, job, service, view, test. Required for a map; leave it out, with summary, when only changing other names.`,
 					Items:       &PropertyItems{Type: "object"},
 				},
 				"edges": {
@@ -373,8 +377,19 @@ func handleToolsList(id json.RawMessage) {
 					Description: "Optional. A map that repeats most of an existing feature's files is refused as a duplicate. If it really is a different feature, name the existing feature(s) here to save it anyway.",
 					Items:       &PropertyItems{Type: "string"},
 				},
+				"aliases": {
+					Type: "array",
+					Description: "Optional, at most 10 in all: other names to add to the map, short phrases people use for it that are not its name (e.g. ['proofreading'] for 'text polish'). Each is added to the ones it has. " +
+						"An other name must not be any map's name or other name, or a category's name, case ignored.",
+					Items: &PropertyItems{Type: "string"},
+				},
+				"remove_aliases": {
+					Type:        "array",
+					Description: "Optional: other names to take off the map, as shown after 'Other names:' when it is opened.",
+					Items:       &PropertyItems{Type: "string"},
+				},
 			},
-			Required: []string{"feature", "summary", "members"},
+			Required: []string{"feature"},
 		},
 	}
 
