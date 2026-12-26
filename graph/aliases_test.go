@@ -13,7 +13,7 @@ import (
 func addAliases(t *testing.T, db *sql.DB, name string, aliases ...string) {
 	t.Helper()
 	change := &AliasChange{Add: aliases}
-	problems, err := CheckAliases(db, name, change)
+	problems, err := CheckAliases(db, nil, name, change)
 	if err != nil || len(problems) > 0 {
 		t.Fatalf("CheckAliases(%q, %v): %v %v", name, aliases, problems, err)
 	}
@@ -75,7 +75,7 @@ func TestCheckAliases_RefusesNamesTouchpointsCouldNotTellApart(t *testing.T) {
 		"", // empty
 		strings.Repeat("x", MaxAliasChars+1),
 	}, Remove: []string{"sso"}}
-	problems, err := CheckAliases(db, "sign in", change)
+	problems, err := CheckAliases(db, nil, "sign in", change)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestCheckAliases_ANewMapMayNotTakeAnotherMapsOtherName(t *testing.T) {
 	_, _, db := categorized(t)
 	addAliases(t, db, "invoices", "dunning")
 
-	problems, err := CheckAliases(db, "Dunning", nil)
+	problems, err := CheckAliases(db, nil, "Dunning", nil)
 	if err != nil || len(problems) != 1 || !strings.Contains(problems[0], `"Dunning" is another name of the map "invoices"`) {
 		t.Errorf("problems = %v %v", problems, err)
 	}
@@ -114,7 +114,7 @@ func TestCheckAliases_CapsHowManyAMapCarries(t *testing.T) {
 	for i := 0; i <= MaxAliases; i++ {
 		many = append(many, "other name "+string(rune('a'+i)))
 	}
-	problems, err := CheckAliases(db, "invoices", &AliasChange{Add: many})
+	problems, err := CheckAliases(db, nil, "invoices", &AliasChange{Add: many})
 	if err != nil || len(problems) != 1 || !strings.Contains(problems[0], "at most 10") {
 		t.Errorf("problems = %v %v", problems, err)
 	}
@@ -125,7 +125,7 @@ func TestAliases_RemoveAndReAdd(t *testing.T) {
 	addAliases(t, db, "invoices", "dunning", "payment reminders")
 
 	change := &AliasChange{Remove: []string{"DUNNING"}}
-	if problems, err := CheckAliases(db, "invoices", change); err != nil || len(problems) > 0 {
+	if problems, err := CheckAliases(db, nil, "invoices", change); err != nil || len(problems) > 0 {
 		t.Fatalf("%v %v", problems, err)
 	}
 	after, err := UpdateAliases(db, "invoices", "s1", change)
@@ -259,5 +259,113 @@ func TestNamesExactly(t *testing.T) {
 		if got, err := NamesExactly(db, q); err != nil || got != want {
 			t.Errorf("NamesExactly(%q) = %v %v, want %v", q, got, err, want)
 		}
+	}
+}
+
+func TestCheckAliases_RefusesANameThatIsCode(t *testing.T) {
+	root, idx, db := categorized(t)
+	change := &AliasChange{Add: []string{
+		"app/billing/invoice.rb",   // a member's path
+		"boardtemplatescontroller", // a member class, case aside
+		"BoardTemplate",            // a class the index knows
+		"lib/nowhere.rb",           // shaped like a path
+		"template gallery",         // fine
+	}}
+	problems, err := CheckAliases(db, idx, "sign in", change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(problems, "\n")
+	for _, want := range []string{
+		`alias "app/billing/invoice.rb" names code`,
+		`alias "boardtemplatescontroller" names code`,
+		`alias "BoardTemplate" names code`,
+		`alias "lib/nowhere.rb" names code`,
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("problems lack %q:\n%s", want, all)
+		}
+	}
+	if strings.Contains(all, "template gallery") || len(problems) != 4 {
+		t.Errorf("problems = %v", problems)
+	}
+
+	// So a path still gets the class answer, not a map.
+	if text, shown := touch(t, db, root, idx, "app/billing/invoice.rb"); shown.Map != "" || !strings.Contains(text, "Part of: invoices") {
+		t.Errorf("a path should answer with the maps it is part of:\n%s", text)
+	}
+
+	// An import is held to the same rule, against the graph's own refs.
+	cf := parseCategories(t, strings.Replace(categoryJSON,
+		`"sign in": {"category": "Accounts", "subcategory": null, "also": []}`,
+		`"sign in": {"category": "Accounts", "subcategory": null, "also": [], "aliases": ["app/billing/invoice.rb", "BoardTemplatesController"]}`, 1))
+	_, problems, err = ImportCategories(db, cf, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all = strings.Join(problems, "\n")
+	for _, want := range []string{`alias "app/billing/invoice.rb" names code`, `alias "BoardTemplatesController" names code`} {
+		if !strings.Contains(all, want) {
+			t.Errorf("import problems lack %q:\n%s", want, all)
+		}
+	}
+}
+
+func TestNamesCode(t *testing.T) {
+	_, idx, db := categorized(t)
+	for q, want := range map[string]bool{
+		"app/billing/invoice.rb": true, "BoardTemplate": true, "lib/x.rb": true, "Board": true,
+		"invoices": false, "template gallery": false,
+	} {
+		if got, err := NamesCode(db, idx, q); err != nil || got != want {
+			t.Errorf("NamesCode(%q) = %v %v, want %v", q, got, err, want)
+		}
+	}
+}
+
+func TestAliases_CaseIsFoldedBeyondASCII(t *testing.T) {
+	_, _, db := categorized(t)
+	addAliases(t, db, "invoices", "Über billing")
+
+	// Adding it again in another case changes nothing.
+	change := &AliasChange{Add: []string{"über billing"}}
+	if problems, err := CheckAliases(db, nil, "invoices", change); err != nil || len(problems) > 0 {
+		t.Fatalf("%v %v", problems, err)
+	}
+	if len(change.Add) != 0 {
+		t.Errorf("a re-add is not new: %v", change.Add)
+	}
+	if after, _ := UpdateAliases(db, "invoices", "s1", change); !reflect.DeepEqual(after, []string{"Über billing"}) {
+		t.Errorf("after = %v", after)
+	}
+
+	// Another map may not take it in another case.
+	if problems, _ := CheckAliases(db, nil, "sign in", &AliasChange{Add: []string{"ÜBER BILLING"}}); len(problems) != 1 ||
+		!strings.Contains(problems[0], `already another name of the map "invoices"`) {
+		t.Errorf("problems = %v", problems)
+	}
+	if owner, _ := AliasOwner(db, "über billing"); owner != "invoices" {
+		t.Errorf("owner = %q", owner)
+	}
+
+	// Removing it in another case removes the stored one.
+	change = &AliasChange{Remove: []string{"über billing"}}
+	if problems, err := CheckAliases(db, nil, "invoices", change); err != nil || len(problems) > 0 {
+		t.Fatalf("%v %v", problems, err)
+	}
+	if after, _ := UpdateAliases(db, "invoices", "s1", change); len(after) != 0 {
+		t.Errorf("after = %v, want none", after)
+	}
+}
+
+func TestCheckAliases_KeepsOnlyNamesNewToTheMap(t *testing.T) {
+	_, _, db := categorized(t)
+	addAliases(t, db, "invoices", "dunning")
+	change := &AliasChange{Add: []string{"Dunning", "payment reminders"}}
+	if problems, err := CheckAliases(db, nil, "invoices", change); err != nil || len(problems) > 0 {
+		t.Fatalf("%v %v", problems, err)
+	}
+	if !reflect.DeepEqual(change.Add, []string{"payment reminders"}) {
+		t.Errorf("add = %v", change.Add)
 	}
 }

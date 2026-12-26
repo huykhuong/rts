@@ -34,7 +34,20 @@ func handleRecordFeature(args map[string]json.RawMessage, id json.RawMessage, ro
 	_, hasSummary := args["summary"]
 	_, hasMembers := args["members"]
 	if !hasSummary && !hasMembers && !change.Empty() {
-		handleAliasesOnly(args, id, root, session, change, logger)
+		// Without summary and members the call only changes other names, so
+		// anything else it carries would be dropped: say so instead.
+		var dropped []string
+		for _, k := range []string{"category", "also", "edges", "notes", "distinct_from"} {
+			if _, ok := args[k]; ok {
+				dropped = append(dropped, k)
+			}
+		}
+		if len(dropped) > 0 {
+			sendError(id, fmt.Sprintf("Nothing was saved. Without summary and members, record_feature only changes other names, and this call also carries %s. "+
+				"Send the whole map (summary and members too) to change those, or send feature with only aliases or remove_aliases.", strings.Join(dropped, ", ")))
+			return
+		}
+		handleAliasesOnly(args, id, root, session, change, indexCache, logger)
 		return
 	}
 	f.AliasChange = change
@@ -90,7 +103,7 @@ func handleRecordFeature(args map[string]json.RawMessage, id json.RawMessage, ro
 			return
 		}
 		problems = append(problems, more...)
-		more, err = graph.CheckAliases(existing, f.Name, f.AliasChange)
+		more, err = graph.CheckAliases(existing, idx, f.Name, f.AliasChange)
 		_ = existing.Close()
 		if err != nil {
 			sendError(id, fmt.Sprintf("Could not read the other names: %v", err))
@@ -99,7 +112,7 @@ func handleRecordFeature(args map[string]json.RawMessage, id json.RawMessage, ro
 		problems = append(problems, more...)
 	} else {
 		f.Filing = nil
-		more, err := graph.CheckAliases(nil, f.Name, f.AliasChange)
+		more, err := graph.CheckAliases(nil, idx, f.Name, f.AliasChange)
 		if err != nil {
 			sendError(id, fmt.Sprintf("Could not check the other names: %v", err))
 			return
@@ -175,7 +188,9 @@ func handleRecordFeature(args map[string]json.RawMessage, id json.RawMessage, ro
 		fmt.Fprintf(&buf, "Other names: %s.\n", strings.Join(aliases, "; "))
 	}
 	buf.WriteString("Later sessions get it from touchpoints, and see it listed at startup.\n")
-	buf.WriteString(missedQueriesNote(db, missesOf(logger).list(), f.Name))
+	note, seen := missedQueriesNote(db, idx, missesOf(logger).list(), f.Name)
+	buf.WriteString(note)
+	missesOf(logger).forget(seen)
 	text := buf.String()
 
 	var added []string
@@ -196,7 +211,7 @@ func handleRecordFeature(args map[string]json.RawMessage, id json.RawMessage, ro
 // handleAliasesOnly is record_feature called with a map's name and other
 // names to add or remove, and nothing else: the map is left as it is, so a
 // session adding a name it searched by need not send the whole map again.
-func handleAliasesOnly(args map[string]json.RawMessage, id json.RawMessage, root, session string, change *graph.AliasChange, logger *EventLogger) {
+func handleAliasesOnly(args map[string]json.RawMessage, id json.RawMessage, root, session string, change *graph.AliasChange, indexCache *IndexCache, logger *EventLogger) {
 	name, err := stringArg(args, "feature")
 	if err != nil {
 		sendError(id, err.Error())
@@ -218,7 +233,8 @@ func handleAliasesOnly(args map[string]json.RawMessage, id json.RawMessage, root
 		sendError(id, fmt.Sprintf("No map is named %q. Other names alone can only be given to an existing map; send the whole map, with summary and members, to save a new one.", name))
 		return
 	}
-	problems, err := graph.CheckAliases(db, stored, change)
+	idx, _ := indexCache.Get() // without one, only the graph's own code names are refused
+	problems, err := graph.CheckAliases(db, idx, stored, change)
 	if err != nil {
 		sendError(id, fmt.Sprintf("Could not read the other names: %v", err))
 		return
@@ -474,6 +490,23 @@ func (m *missedQueries) note(query string) {
 	m.queries = append(m.queries, query)
 }
 
+// forget drops queries, as foldName matches them.
+func (m *missedQueries) forget(queries []string) {
+	drop := map[string]bool{}
+	for _, q := range queries {
+		drop[foldName(q)] = true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	kept := m.queries[:0]
+	for _, q := range m.queries {
+		if !drop[foldName(q)] {
+			kept = append(kept, q)
+		}
+	}
+	m.queries = kept
+}
+
 // list returns the queries, most recent first.
 func (m *missedQueries) list() []string {
 	m.mu.Lock()
@@ -489,21 +522,30 @@ func (m *missedQueries) list() []string {
 // earlier touchpoints queries in the session found nothing much: those
 // queries, and how to make the ones that mean this map its other names.
 // Queries that now name something exactly (this map, another map, an other
-// name or a category) are left out. Nothing is added by itself: only the
-// session knows which of its searches meant this map.
-func missedQueriesNote(db *sql.DB, queries []string, mapName string) string {
-	var keep []string
+// name or a category) or that name code (a class or path, which may not be
+// an other name) are left out. Nothing is added by itself: only the session
+// knows which of its searches meant this map.
+//
+// It also returns every query it looked at, shown or left out, so the
+// caller can forget them: a later save in the session lists only what was
+// missed since, and queries past the cap are kept for it.
+func missedQueriesNote(db *sql.DB, idx *index.IndexFile, queries []string, mapName string) (string, []string) {
+	var keep, seen []string
 	for _, q := range queries {
-		if named, err := graph.NamesExactly(db, q); err != nil || named {
-			continue
-		}
-		keep = append(keep, q)
 		if len(keep) == maxMissesListed {
 			break
 		}
+		seen = append(seen, q)
+		if named, err := graph.NamesExactly(db, q); err != nil || named {
+			continue
+		}
+		if code, err := graph.NamesCode(db, idx, q); err != nil || code {
+			continue
+		}
+		keep = append(keep, q)
 	}
 	if len(keep) == 0 {
-		return ""
+		return "", seen
 	}
 	quoted := make([]string, len(keep))
 	for i, q := range keep {
@@ -513,5 +555,5 @@ func missedQueriesNote(db *sql.DB, queries []string, mapName string) string {
 	return fmt.Sprintf("\nEarlier in this session touchpoints found no map, or only loose matches, for: %s. "+
 		"If any of them means this map, make it another name of it, so the next session that words it that way opens this map directly: "+
 		"call record_feature with only feature %q and aliases (e.g. %s). Leave out any that meant something else.\n",
-		strings.Join(quoted, ", "), mapName, example)
+		strings.Join(quoted, ", "), mapName, example), seen
 }

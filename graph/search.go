@@ -361,10 +361,13 @@ func stem(w string) string {
 }
 
 // stemKept are the words whose cut form is another word: "production" is
-// not "product", "projection" not "project", "paste" not "past".
+// not "product", "projection" not "project", "paste" not "past", "united"
+// not "unit", "evening" not "even".
 var stemKept = map[string]string{
 	"production": "production", "projection": "projection", "exception": "exception", "question": "question",
 	"paste": "paste", "pasted": "paste", "pasting": "paste",
+	"unite": "unite", "united": "unite", "uniting": "unite",
+	"evening": "evening",
 }
 
 // restore turns what is left after -ing or -ed into the stem the plain word

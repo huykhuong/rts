@@ -1613,7 +1613,12 @@ weighed the same, so "report" or "board", in dozens of maps, counted like
   names and leave the map alone, so adding one costs no resend. They live in
   a `feature_aliases` table created on open (schema version still 5). An
   other name is unique, and is no map's name and no category's, case
-  ignored; a new map may not take another map's other name. An exact other
+  ignored (Unicode too, compared in Go rather than by SQLite's ASCII-only
+  NOCASE), and does not name code: a path, a class the index knows, or a
+  map's member or connection, which touchpoints must keep answering with the
+  maps it belongs to. A new map may not take another map's other name.
+  Sent with only `feature`, other names refuse any other map field rather
+  than drop it. An exact other
   name opens the map ("Matched other name …"), word search counts it as the
   name, an opened map lists them, `project_map` shows them, and `rts
   categories export`/`import` carry them per assignment (an assignment
@@ -1621,11 +1626,13 @@ weighed the same, so "report" or "board", in dozens of maps, counted like
 - **Learning from misses.** A session's `touchpoints` queries that found no
   map or only weak or partial hits are kept in memory for the session. When
   it saves a map, the reply lists the ones that do not now name something
-  exactly and says how to add those that mean this map as other names.
-  Nothing is added by itself.
+  exactly or name code, and says how to add those that mean this map as
+  other names. The queries it looked at are then forgotten, so a later save
+  lists only what was missed since. Nothing is added by itself.
 - **Logging.** A touchpoints `hit` opened by an other name carries
   `alias_of` (the map); a `suggest` whose best hit is partial carries
-  `partial: true`; `record_feature` carries `aliases_added`.
+  `partial: true`; `record_feature` carries `aliases_added`, only the names
+  new to the map.
 
 ### Measured offline
 

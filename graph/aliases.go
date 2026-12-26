@@ -14,9 +14,12 @@ package graph
 import (
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"rts/index"
 )
 
 const aliasesSchema = `
@@ -102,32 +105,124 @@ func allAliases(q querier) (map[string][]string, error) {
 	return out, rows.Err()
 }
 
+// aliasRow is one stored other name.
+type aliasRow struct {
+	feature int64
+	alias   string
+	name    string // the map's
+}
+
+// loadAliases reads every other name. The table is small, and comparing in
+// Go folds case beyond ASCII, which SQLite's NOCASE does not: "über" and
+// "Über" are one name here.
+func loadAliases(q querier) ([]aliasRow, error) {
+	if ok, err := hasTable(q, "feature_aliases"); err != nil || !ok {
+		return nil, err
+	}
+	rows, err := q.Query("SELECT a.feature_id, a.alias, f.name FROM feature_aliases a JOIN features f ON f.id = a.feature_id ORDER BY f.name COLLATE NOCASE, a.rowid")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []aliasRow
+	for rows.Next() {
+		var r aliasRow
+		if err := rows.Scan(&r.feature, &r.alias, &r.name); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// foldKey is a name as other names are compared: whitespace collapsed and
+// case folded, Unicode included.
+func foldKey(s string) string {
+	return strings.ToLower(clean(s))
+}
+
+// findAlias returns the stored other name s is, case aside.
+func findAlias(q querier, s string) (aliasRow, bool, error) {
+	all, err := loadAliases(q)
+	if err != nil {
+		return aliasRow{}, false, err
+	}
+	k := foldKey(s)
+	for _, r := range all {
+		if foldKey(r.alias) == k {
+			return r, true, nil
+		}
+	}
+	return aliasRow{}, false, nil
+}
+
 // AliasOwner returns the map an exact other name belongs to, by its stored
 // name, or "" when it is no map's other name.
 func AliasOwner(q querier, alias string) (string, error) {
-	if ok, err := hasTable(q, "feature_aliases"); err != nil || !ok {
+	r, ok, err := findAlias(q, alias)
+	if err != nil || !ok {
 		return "", err
 	}
-	var name string
-	err := q.QueryRow("SELECT f.name FROM feature_aliases a JOIN features f ON f.id = a.feature_id WHERE a.alias = ?", clean(alias)).Scan(&name)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	return name, err
+	return r.name, nil
 }
 
 // aliasFeature returns the map an exact other name opens, and the other
 // name as stored; sql.ErrNoRows when it is no map's other name.
 func aliasFeature(q querier, alias string) (int64, string, error) {
-	if ok, err := hasTable(q, "feature_aliases"); err != nil {
+	r, ok, err := findAlias(q, alias)
+	if err != nil {
 		return 0, "", err
-	} else if !ok {
+	}
+	if !ok {
 		return 0, "", sql.ErrNoRows
 	}
-	var id int64
-	var stored string
-	err := q.QueryRow("SELECT feature_id, alias FROM feature_aliases WHERE alias = ?", clean(alias)).Scan(&id, &stored)
-	return id, stored, err
+	return r.feature, r.alias, nil
+}
+
+// mapNamed returns the map whose name s is, case aside (Unicode included),
+// as stored.
+func mapNamed(q querier, s string) (string, bool, error) {
+	rows, err := q.Query("SELECT name FROM features")
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = rows.Close() }()
+	k := foldKey(s)
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return "", false, err
+		}
+		if foldKey(n) == k {
+			return n, true, nil
+		}
+	}
+	return "", false, rows.Err()
+}
+
+// NamesCode reports whether s names code: it is shaped like a file path (no
+// spaces, and a slash or an extension), the index knows a class or module by
+// it, or a map's member or connection is it, case aside. touchpoints answers
+// code with the maps it belongs to, so an other name may not be code, and a
+// search for code is no candidate other name. idx may be nil.
+func NamesCode(q querier, idx *index.IndexFile, s string) (bool, error) {
+	s = clean(s)
+	if s == "" {
+		return false, nil
+	}
+	if !strings.Contains(s, " ") && (strings.Contains(s, "/") || filepath.Ext(s) != "") {
+		return true, nil
+	}
+	if idx != nil {
+		if _, _, err := lookupClass(idx, s); err == nil {
+			return true, nil
+		}
+	}
+	var n int
+	err := q.QueryRow(`SELECT count(*) FROM (
+		SELECT ref FROM members UNION SELECT src FROM edges UNION SELECT dst FROM edges UNION SELECT ref FROM refs
+	) WHERE ref = ? COLLATE NOCASE`, s).Scan(&n)
+	return n > 0, err
 }
 
 // StoredName returns a map's name as stored, and whether a map has it.
@@ -174,15 +269,18 @@ func Aliases(q querier, name string) ([]string, error) {
 }
 
 // CheckAliases returns what is wrong with the other names a map called name
-// is to gain and lose, every problem at once, and on success cleans
-// change's names. An other name must be unique among every map's other
-// names, and may not be any map's name or any category's, case ignored:
+// is to gain and lose, every problem at once. An other name must be unique
+// among every map's other names, may not be any map's name or any
+// category's, case ignored, and may not name code (see NamesCode):
 // touchpoints must be able to tell what an exact name means. It also
 // refuses a new map whose name is already another map's other name.
 //
+// On success it rewrites change: Add keeps only the names new to the map,
+// cleaned, and Remove names each as it is stored.
+//
 // db is nil in a project with no graph yet, which has no names to clash
-// with.
-func CheckAliases(db *sql.DB, name string, change *AliasChange) ([]string, error) {
+// with; idx may be nil, and then only the graph's own code names count.
+func CheckAliases(db *sql.DB, idx *index.IndexFile, name string, change *AliasChange) ([]string, error) {
 	name = strings.TrimSpace(name)
 	var problems []string
 
@@ -215,9 +313,9 @@ func CheckAliases(db *sql.DB, name string, change *AliasChange) ([]string, error
 			return nil, err
 		}
 	}
-	has := map[string]bool{}
+	stored := map[string]string{} // fold key -> this map's other name as stored
 	for _, a := range current {
-		has[strings.ToLower(a)] = true
+		stored[foldKey(a)] = a
 	}
 
 	var tree *Tree
@@ -229,25 +327,26 @@ func CheckAliases(db *sql.DB, name string, change *AliasChange) ([]string, error
 	}
 
 	removing := map[string]bool{}
-	for i, a := range change.Remove {
+	var remove []string
+	for _, a := range change.Remove {
 		a = clean(a)
-		change.Remove[i] = a
-		k := strings.ToLower(a)
+		k := foldKey(a)
 		switch {
 		case a == "":
 			problems = append(problems, "remove_aliases holds an empty name")
-		case !has[k]:
+		case stored[k] == "":
 			problems = append(problems, fmt.Sprintf("remove_aliases %q is not one of this map's other names%s", a, currentNames(current)))
-		default:
+		case !removing[k]:
 			removing[k] = true
+			remove = append(remove, stored[k])
 		}
 	}
 
 	adding := map[string]bool{}
-	for i, a := range change.Add {
+	var add []string
+	for _, a := range change.Add {
 		a = clean(a)
-		change.Add[i] = a
-		k := strings.ToLower(a)
+		k := foldKey(a)
 		switch {
 		case a == "":
 			problems = append(problems, "aliases holds an empty name")
@@ -255,7 +354,7 @@ func CheckAliases(db *sql.DB, name string, change *AliasChange) ([]string, error
 		case len(a) > MaxAliasChars:
 			problems = append(problems, fmt.Sprintf("alias %q is %d characters; keep it under %d", a, len(a), MaxAliasChars))
 			continue
-		case strings.EqualFold(a, name):
+		case k == foldKey(name):
 			problems = append(problems, fmt.Sprintf("alias %q is the map's own name", a))
 			continue
 		case adding[k]:
@@ -269,18 +368,28 @@ func CheckAliases(db *sql.DB, name string, change *AliasChange) ([]string, error
 			continue
 		}
 		adding[k] = true
-		if has[k] {
+		if stored[k] != "" {
 			continue // already this map's: adding it again changes nothing
 		}
 		if db == nil {
+			if !strings.Contains(a, " ") && (strings.Contains(a, "/") || filepath.Ext(a) != "") {
+				problems = append(problems, fmt.Sprintf("alias %q names code; touchpoints answers it with the maps that code belongs to", a))
+				continue
+			}
+			add = append(add, a)
 			continue
 		}
-		var other string
-		if err := db.QueryRow("SELECT name FROM features WHERE name = ?", a).Scan(&other); err == nil {
+		if code, err := NamesCode(db, idx, a); err != nil {
+			return nil, err
+		} else if code {
+			problems = append(problems, fmt.Sprintf("alias %q names code; touchpoints answers it with the maps that code belongs to", a))
+			continue
+		}
+		if other, ok, err := mapNamed(db, a); err != nil {
+			return nil, err
+		} else if ok {
 			problems = append(problems, fmt.Sprintf("alias %q is the name of the map %q", a, other))
 			continue
-		} else if err != sql.ErrNoRows {
-			return nil, err
 		}
 		owner, err := AliasOwner(db, a)
 		if err != nil {
@@ -288,17 +397,16 @@ func CheckAliases(db *sql.DB, name string, change *AliasChange) ([]string, error
 		}
 		if owner != "" {
 			problems = append(problems, fmt.Sprintf("alias %q is already another name of the map %q; remove it there first", a, owner))
+			continue
 		}
+		add = append(add, a)
 	}
 
-	after := len(current) - len(removing)
-	for k := range adding {
-		if !has[k] {
-			after++
-		}
-	}
-	if after > MaxAliases {
+	if after := len(current) - len(remove) + len(add); after > MaxAliases {
 		problems = append(problems, fmt.Sprintf("the map would have %d other names; at most %d", after, MaxAliases))
+	}
+	if len(problems) == 0 {
+		change.Add, change.Remove = add, remove
 	}
 	return problems, nil
 }
@@ -310,9 +418,10 @@ func currentNames(current []string) string {
 	return ": " + quoteAll(current)
 }
 
-// applyAliases stores an alias change for feature id inside a transaction.
-// The table's unique index is the last word: two sessions adding the same
-// other name at once cannot both succeed.
+// applyAliases stores an alias change for feature id inside a transaction:
+// Remove as stored, Add as new names, the way CheckAliases leaves them. The
+// table's unique index is the last word: two sessions adding the same other
+// name at once cannot both succeed.
 func applyAliases(tx *sql.Tx, id int64, session string, change *AliasChange) error {
 	if change.Empty() {
 		return nil
@@ -324,14 +433,6 @@ func applyAliases(tx *sql.Tx, id int64, session string, change *AliasChange) err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, a := range change.Add {
-		var owner int64
-		err := tx.QueryRow("SELECT feature_id FROM feature_aliases WHERE alias = ?", a).Scan(&owner)
-		if err == nil && owner == id {
-			continue
-		}
-		if err != nil && err != sql.ErrNoRows {
-			return err
-		}
 		if _, err := tx.Exec("INSERT INTO feature_aliases (feature_id, alias, session, added_at) VALUES (?, ?, ?, ?)", id, a, session, now); err != nil {
 			return fmt.Errorf("adding other name %q: %w", a, err)
 		}
@@ -402,30 +503,19 @@ func importAliases(tx *sql.Tx, cf *CategoryFile, features map[string]int64, add 
 
 	// Every other name the graph will hold after the import: those kept on
 	// maps the file gives no aliases for, then those the file gives.
-	owner := map[string]string{} // lower-cased alias -> map name
-	if ok, err := hasTable(tx, "feature_aliases"); err != nil {
+	owner := map[string]string{} // fold key -> map name
+	kept, err := loadAliases(tx)
+	if err != nil {
 		return nil, err
-	} else if ok {
-		rows, err := tx.Query("SELECT a.feature_id, a.alias, f.name FROM feature_aliases a JOIN features f ON f.id = a.feature_id ORDER BY f.name COLLATE NOCASE, a.rowid")
-		if err != nil {
-			return nil, err
+	}
+	for _, r := range kept {
+		if replaced[r.feature] {
+			continue
 		}
-		for rows.Next() {
-			var id int64
-			var alias, name string
-			if err := rows.Scan(&id, &alias, &name); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			if replaced[id] {
-				continue
-			}
-			owner[strings.ToLower(alias)] = name
-			if categoryNamed(strings.ToLower(alias)) {
-				add("%q is another name of the map %q and the name of a category; rename the category, or give the map's assignment aliases without it", alias, name)
-			}
+		owner[foldKey(r.alias)] = r.name
+		if categoryNamed(foldKey(r.alias)) {
+			add("%q is another name of the map %q and the name of a category; rename the category, or give the map's assignment aliases without it", r.alias, r.name)
 		}
-		_ = rows.Close()
 	}
 
 	for _, name := range keys {
@@ -438,10 +528,14 @@ func importAliases(tx *sql.Tx, cf *CategoryFile, features map[string]int64, add 
 		mine := map[string]bool{}
 		for _, a := range aliases {
 			a = clean(a)
-			k := strings.ToLower(a)
+			k := foldKey(a)
 			if _, isMap := features[k]; isMap && a != "" {
 				add("assignment %q: alias %q is the name of a map", name, a)
 				continue
+			}
+			code, err := NamesCode(tx, nil, a)
+			if err != nil {
+				return nil, err
 			}
 			other, taken := owner[k]
 			switch {
@@ -453,6 +547,8 @@ func importAliases(tx *sql.Tx, cf *CategoryFile, features map[string]int64, add 
 				add("assignment %q: alias %q is listed twice", name, a)
 			case categoryNamed(k):
 				add("assignment %q: alias %q is the name of a category", name, a)
+			case code:
+				add("assignment %q: alias %q names code; touchpoints answers it with the maps that code belongs to", name, a)
 			case taken:
 				add("assignment %q: alias %q is already another name of %q", name, a, other)
 			default:

@@ -31,6 +31,8 @@ func TestStem_MergesTheFormsOfAWord(t *testing.T) {
 		{"image", "images", "imaging"},
 		{"style", "styled", "styling"},
 		{"connect", "connected", "connection"},
+		{"unite", "united", "uniting"},
+		{"evening", "evenings"},
 	} {
 		want := stem(group[0])
 		for _, w := range group[1:] {
@@ -62,6 +64,8 @@ func TestStem_KeepsLookalikesApart(t *testing.T) {
 		{"assign", "assignee"},
 		{"data", "date"},
 		{"copied", "pied"},
+		{"unit", "united"},
+		{"even", "evening"},
 	} {
 		if stem(pair[0]) == stem(pair[1]) {
 			t.Errorf("stem merges %q and %q into %q", pair[0], pair[1], stem(pair[0]))

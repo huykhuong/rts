@@ -106,10 +106,13 @@ func TestRecordFeature_ListsTheSessionsMissedQueriesAsOtherNames(t *testing.T) {
 		t.Errorf("a query that opened a map is not a miss:\n%s", saved)
 	}
 
-	// Once it is another name, it is no longer offered.
+	// Once it is another name, it is no longer offered, even when searched
+	// for again.
 	resultText(t, sessionCall(t, root, logger, "record_feature", map[string]interface{}{"feature": "coupon codes", "aliases": []string{"promo codes"}}))
+	sessionCall(t, root, logger, "touchpoints", map[string]interface{}{"name": "gift cards"})
+	missesOf(logger).note("promo codes")
 	again := resultText(t, sessionCall(t, root, logger, "record_feature", m))
-	if strings.Contains(again, "Promo Codes") || !strings.Contains(again, `"voucher redemption"`) {
+	if strings.Contains(again, `"promo codes"`) || !strings.Contains(again, `for: "gift cards".`) {
 		t.Errorf("an other name already given is not offered again:\n%s", again)
 	}
 
@@ -155,5 +158,46 @@ func TestToolDescriptions_TellSessionsAboutOtherNames(t *testing.T) {
 	}
 	if !strings.Contains(serverInstructions, "aliases") {
 		t.Errorf("the MCP instructions should say when to add other names")
+	}
+}
+
+func TestRecordFeature_OtherNamesAloneRefuseOtherMapFields(t *testing.T) {
+	root := categorizedProject(t)
+	got := errorText(t, callTool(t, root, "record_feature", map[string]interface{}{
+		"feature": "accounts", "aliases": []string{"teams"}, "category": "Customers", "notes": []string{"x"},
+	}))
+	if !strings.Contains(got, "category, notes") || !strings.Contains(got, "Nothing was saved") {
+		t.Errorf("error should name the fields it would drop: %s", got)
+	}
+}
+
+func TestRecordFeature_LogsOnlyOtherNamesNewToTheMap(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RTS_LOG", "")
+	root := categorizedProject(t)
+	logger := NewEventLogger("s1", root)
+	resultText(t, sessionCall(t, root, logger, "record_feature", map[string]interface{}{"feature": "accounts", "aliases": []string{"teams"}}))
+	resultText(t, sessionCall(t, root, logger, "record_feature", map[string]interface{}{"feature": "accounts", "aliases": []string{"Teams", "orgs"}}))
+	events := loggedEvents(t, os.Getenv("HOME"))
+	if ev := events[len(events)-1]; !reflect.DeepEqual(ev.AliasesAdded, []string{"orgs"}) {
+		t.Errorf("aliases_added = %v, want [orgs]", ev.AliasesAdded)
+	}
+}
+
+func TestRecordFeature_ListsMissedQueriesOnceAndNeverCode(t *testing.T) {
+	root := categorizedProject(t)
+	logger := NewEventLogger("s1", root)
+	for _, q := range []string{"promo codes", "app/billing/unmapped.rb"} {
+		sessionCall(t, root, logger, "touchpoints", map[string]interface{}{"name": q})
+	}
+	m := newMap("coupon codes")
+	m["category"] = "Billing / Coupons"
+	first := resultText(t, sessionCall(t, root, logger, "record_feature", m))
+	if !strings.Contains(first, `for: "promo codes".`) {
+		t.Errorf("the miss should be listed, and the path left out:\n%s", first)
+	}
+	again := resultText(t, sessionCall(t, root, logger, "record_feature", m))
+	if strings.Contains(again, "Earlier in this session") {
+		t.Errorf("queries already shown are not shown again:\n%s", again)
 	}
 }
