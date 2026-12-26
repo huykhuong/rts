@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"rts/graph"
 	"rts/voice"
@@ -103,7 +106,7 @@ func TestGraphRm_DryRunThenRemoveThenRestore(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 	wantIn(t, out, `Removed "invoices" (saved as version`, "filed under: Billing",
-		`1 voice, 1 open stay kept under this name`, `Undo: rts graph restore "invoices"`, "no restart is needed")
+		`1 voice, 1 open stay kept under this name`, `Undo: rts graph restore "invoices" --version `, "no restart is needed")
 	if _, left := exported(t, root); reflect.DeepEqual(left, names) {
 		t.Errorf("the map is still listed: %v", left)
 	}
@@ -206,4 +209,110 @@ func TestGraphEdit_RefusalsAndUsage(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(empty, ".rts")); !os.IsNotExist(err) {
 		t.Errorf("a refused rm created .rts")
 	}
+}
+
+func TestGraphRename_IntoANameWithKeptVoicesNeedsTakeVoices(t *testing.T) {
+	root := filedProject(t)
+	// "invoices" is removed; its voice stays under the name.
+	if code, _, errOut := graphCLI(t, root, "rm", "invoices"); code != 0 {
+		t.Fatal(errOut)
+	}
+	before, _ := os.ReadFile(voice.Path(root))
+
+	for _, dry := range []bool{true, false} {
+		args := []string{"rename", "sign in", "invoices"}
+		if dry {
+			args = []string{"rename", "--dry-run", "sign in", "invoices"}
+		}
+		code, _, errOut := graphCLI(t, root, args...)
+		if code != 1 {
+			t.Errorf("%v: exit %d", args, code)
+		}
+		wantIn(t, errOut, `1 voice is kept under "invoices"`, "--take-voices", "nothing was changed")
+	}
+	if after, _ := os.ReadFile(voice.Path(root)); string(after) != string(before) {
+		t.Errorf("a refused rename changed voices.json")
+	}
+	if _, names := exported(t, root); !contains(names, "sign in") {
+		t.Errorf("a refused rename renamed the map: %v", names)
+	}
+
+	code, out, errOut := graphCLI(t, root, "rename", "--take-voices", "sign in", "invoices")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	wantIn(t, out, `takes the 1 voice already kept under "invoices"`)
+}
+
+func TestGraphRename_DryRunCreatesNoFiles(t *testing.T) {
+	root := filedProject(t)
+	lock := filepath.Join(root, ".rts", "voices.lock")
+	_ = os.Remove(lock)
+	if code, _, errOut := graphCLI(t, root, "rename", "--dry-run", "invoices", "billing documents"); code != 0 {
+		t.Fatal(errOut)
+	}
+	if _, err := os.Stat(lock); !os.IsNotExist(err) {
+		t.Errorf("a dry run created %s", lock)
+	}
+}
+
+func TestGraphEdit_RefusedWhileAnOlderServerRuns(t *testing.T) {
+	root := filedProject(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	saved := executableTime
+	executableTime = func() (time.Time, error) { return time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC), nil }
+	defer func() { executableTime = saved }()
+
+	live := filepath.Join(home, ".rts", "live")
+	if err := os.MkdirAll(live, 0755); err != nil {
+		t.Fatal(err)
+	}
+	register := func(pid int, started string) {
+		data, _ := json.Marshal(map[string]any{"pid": pid, "session": "s-old", "claude_session": "c-123", "root": root, "started": started})
+		if err := os.WriteFile(filepath.Join(live, strconv.Itoa(pid)+".json"), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	register(1<<22-7, "2026-12-01T00:00:00Z")     // dead: ignored
+	register(os.Getpid(), "2026-12-26T13:00:00Z") // started after the install: fine
+	if code, _, errOut := graphCLI(t, root, "rm", "invoices"); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if code, _, _ := graphCLI(t, root, "restore", "invoices"); code != 0 {
+		t.Fatal("restore failed")
+	}
+
+	register(os.Getpid(), "2026-12-26T11:00:00Z") // started before it
+	before, _ := exported(t, root)
+	for _, args := range [][]string{{"rm", "invoices"}, {"rename", "invoices", "x"}, {"restore", "invoices"}} {
+		code, _, errOut := graphCLI(t, root, args...)
+		if code != 1 {
+			t.Errorf("%v: exit %d", args, code)
+		}
+		wantIn(t, errOut, "started before this rts was installed", fmt.Sprintf("pid %d", os.Getpid()), "c-123", "--force")
+	}
+	if after, _ := exported(t, root); after != before {
+		t.Errorf("a refused command changed the graph")
+	}
+
+	code, out, errOut := graphCLI(t, root, "rm", "--dry-run", "invoices")
+	if code != 0 {
+		t.Fatalf("dry run: exit %d: %s", code, errOut)
+	}
+	wantIn(t, errOut, "started before this rts was installed")
+	wantIn(t, out, "Dry run")
+
+	if code, _, errOut := graphCLI(t, root, "rm", "--force", "invoices"); code != 0 {
+		t.Errorf("--force: exit %d: %s", code, errOut)
+	}
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }

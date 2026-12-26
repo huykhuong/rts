@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,7 +38,7 @@ func voicesProject(t *testing.T, content string) string {
 func TestMoveFeature_MovesAndUndoPutsTheFileBack(t *testing.T) {
 	root := voicesProject(t, twoFeatures)
 
-	m, err := MoveFeature(root, "HTML treemap board", "treemap board", false)
+	m, err := MoveFeature(root, "HTML treemap board", "treemap board", false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,8 +56,20 @@ func TestMoveFeature_MovesAndUndoPutsTheFileBack(t *testing.T) {
 		t.Errorf("undo did not put the file back byte for byte:\n%s", data)
 	}
 
+	// Without merge, a name that already holds voices is refused, dry run
+	// or not, and nothing is written.
+	for _, dry := range []bool{true, false} {
+		var occupied *Occupied
+		if _, err := MoveFeature(root, "html treemap board", "treemap board", dry, false); !errors.As(err, &occupied) || occupied.Kept != 1 || occupied.Moving != 2 {
+			t.Errorf("dry run %v: err = %v, want Occupied 1 kept, 2 moving", dry, err)
+		}
+	}
+	if data, _ := os.ReadFile(Path(root)); string(data) != twoFeatures {
+		t.Errorf("a refused move wrote the file")
+	}
+
 	// The lock is released: another move can run.
-	m, err = MoveFeature(root, "html treemap board", "treemap", true)
+	m, err = MoveFeature(root, "html treemap board", "treemap", true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +84,7 @@ func TestMoveFeature_MovesAndUndoPutsTheFileBack(t *testing.T) {
 
 func TestMoveFeature_ANameWithoutVoicesWritesNothing(t *testing.T) {
 	root := voicesProject(t, "")
-	m, err := MoveFeature(root, "a", "b", false)
+	m, err := MoveFeature(root, "a", "b", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +97,7 @@ func TestMoveFeature_ANameWithoutVoicesWritesNothing(t *testing.T) {
 
 	// A change of letter case keeps the voices and takes the new spelling.
 	root = voicesProject(t, twoFeatures)
-	m, err = MoveFeature(root, "treemap board", "Treemap Board", false)
+	m, err = MoveFeature(root, "treemap board", "Treemap Board", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}

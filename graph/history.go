@@ -121,6 +121,25 @@ func filingOf(q querier, id int64) (*filedSnapshot, error) {
 	return out, rows.Err()
 }
 
+// removalKey prefixes the name column of a removal's row. A build of rts
+// from before removals were kept trims a map's history on every re-save
+// with `name = ? COLLATE NOCASE`, keeping the newest three rows; under the
+// plain name, a removed map's only version would be deleted by a few
+// re-saves of a map that took its name. Under this key that query never
+// matches it. The row stays in feature_history rather than a table of its
+// own so every version shares one sequence of numbers, which is the order
+// lives are read in. Older builds never read history, so they lose nothing.
+// The unit separators keep it from being any name a person would type.
+const removalKey = "\x1fremoved\x1f"
+
+// storedName is the name column a version of name is kept under.
+func storedName(name string, removal bool) string {
+	if removal {
+		return removalKey + name
+	}
+	return name
+}
+
 // historyRow is one stored version.
 type historyRow struct {
 	ID         int64
@@ -135,7 +154,8 @@ func (r historyRow) removal() bool { return r.snap.RemovedBy != "" }
 // historyOf lists a name's versions, oldest first. A row whose snapshot
 // cannot be read is an error: restore must not guess which life it was in.
 func historyOf(q querier, name string) ([]historyRow, error) {
-	rows, err := q.Query("SELECT id, name, snapshot, replaced_at FROM feature_history WHERE name = ? COLLATE NOCASE ORDER BY id", strings.TrimSpace(name))
+	name = strings.TrimSpace(name)
+	rows, err := q.Query("SELECT id, name, snapshot, replaced_at FROM feature_history WHERE name = ?1 COLLATE NOCASE OR name = ?2 COLLATE NOCASE ORDER BY id", name, removalKey+name)
 	if err != nil {
 		return nil, err
 	}
@@ -147,6 +167,7 @@ func historyOf(q querier, name string) ([]historyRow, error) {
 		if err := rows.Scan(&r.ID, &r.Name, &raw, &at); err != nil {
 			return nil, err
 		}
+		r.Name = strings.TrimPrefix(r.Name, removalKey)
 		if err := json.Unmarshal([]byte(raw), &r.snap); err != nil {
 			return nil, fmt.Errorf("saved version %d of %q cannot be read: %w", r.ID, r.Name, err)
 		}
@@ -181,7 +202,7 @@ func addHistory(tx *sql.Tx, name string, s snapshot, now string) (int64, error) 
 	if err != nil {
 		return 0, err
 	}
-	res, err := tx.Exec("INSERT INTO feature_history (name, snapshot, replaced_at) VALUES (?, ?, ?)", name, string(data), now)
+	res, err := tx.Exec("INSERT INTO feature_history (name, snapshot, replaced_at) VALUES (?, ?, ?)", storedName(name, s.RemovedBy != ""), string(data), now)
 	if err != nil {
 		return 0, err
 	}

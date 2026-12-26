@@ -3,6 +3,7 @@ package graph
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -454,9 +455,13 @@ func TestRemoveThenRenameIntoTheName(t *testing.T) {
 		t.Errorf("rename = %+v; its versions must follow the removed map's", r)
 	}
 
-	// The current map's earlier version is the carried one, not the removed
-	// map.
-	res, p, err := Restore(db, nil, "invoices", 0)
+	// Two maps have had the name, so a bare restore could mean either: it
+	// is refused with both listed, and --version picks.
+	_, _, err = Restore(db, nil, "invoices", 0)
+	refusedWith(t, err, "pass --version")
+	refusedWith(t, err, fmt.Sprintf("This map's earlier versions: %d", r.Versions[0]))
+	refusedWith(t, err, fmt.Sprintf("%d (removed by rts graph rm", removed[0].Version))
+	res, p, err := Restore(db, nil, "invoices", r.Versions[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,5 +532,61 @@ func TestRecord_ANewMapDoesNotInheritAGoneMapsVersions(t *testing.T) {
 	rows, _ := historyOf(db, "ghost")
 	if len(rows) != 1 || rows[0].snap.RemovedBy != removedEarlier {
 		t.Errorf("history = %+v", rows)
+	}
+}
+
+// oldTrim is the history trim of rts builds before removals were kept,
+// which every session started before an upgrade still runs on each re-save.
+const oldTrim = `DELETE FROM feature_history WHERE name = ?1 COLLATE NOCASE AND id NOT IN (
+	SELECT id FROM feature_history WHERE name = ?1 COLLATE NOCASE ORDER BY id DESC LIMIT ?2)`
+
+func TestRemovalVersionsSurviveTheOldTrim(t *testing.T) {
+	root, idx, db := categorized(t)
+	fileMap(t, db, root, idx, "sign in", "app/auth/session.rb")
+	removed, p, err := Remove(db, []string{"invoices"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit(t, p)
+	if _, p, err := Rename(db, nil, "sign in", "invoices", false); err != nil {
+		t.Fatal(err)
+	} else {
+		commit(t, p)
+	}
+
+	// Re-saves of "invoices" by an older rts: its own row, then its trim.
+	for i := 0; i < 5; i++ {
+		if _, err := db.Exec(`INSERT INTO feature_history (name, snapshot, replaced_at) VALUES ('invoices', '{"Name":"invoices","Summary":"old build"}', '2026-12-26T00:00:00Z')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(oldTrim, "invoices", 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := count(t, db, "SELECT count(*) FROM feature_history WHERE id = ?", removed[0].Version); n != 1 {
+		t.Fatalf("the old trim deleted the removed map's version")
+	}
+
+	// It still restores, once the name is free again.
+	if _, p, err := Remove(db, []string{"invoices"}); err != nil {
+		t.Fatal(err)
+	} else {
+		commit(t, p)
+	}
+	rows, err := historyOf(db, "invoices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var removals int
+	for _, r := range rows {
+		if r.removal() {
+			removals++
+		}
+		if r.Name != "invoices" {
+			t.Errorf("a version reads back under the name %q", r.Name)
+		}
+	}
+	if removals != 2 {
+		t.Errorf("%d removal versions, want 2", removals)
 	}
 }

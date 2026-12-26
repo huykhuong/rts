@@ -1697,7 +1697,8 @@ names) needs all three, and needs each to be undoable.
   restoring one keeps the map's current filing (or leaves a removed map Not
   filed yet, with a warning).
 - **History lives.** A name's rows are read as lives, each ended by the row
-  its removal wrote (`removed_by`). Rows after the last removal are the
+  its removal wrote (`removed_by`, kept under the name column
+  `\x1fremoved\x1f<name>`; see below). Rows after the last removal are the
   current map's versions. This is what lets restore refuse a removed map
   whose name another map has since taken, keeps a rename from carrying a
   removed namesake's versions, and stops the 3-version trim from ever
@@ -1722,10 +1723,27 @@ names) needs all three, and needs each to be undoable.
   read voices.json on every call and cache only the symbol index, so a
   change is seen on the next call (tested with one server's caches and
   logger kept across the change). A session that already holds the old name
-  in its context finds no map by it unless `--keep-old-name` was used. A
-  server started from a build older than this one still runs the old trim,
-  which can delete a removal row once the name is re-saved more than twice;
-  install the new build and restart sessions before a cleanup.
+  in its context finds no map by it unless `--keep-old-name` was used.
+- **Older builds and the trim.** Every session started before this build
+  was installed runs an `rts mcp` whose re-save trims a name's history with
+  `name = ? COLLATE NOCASE`, keeping the newest three rows. Under the plain
+  name a removal row would go after one re-save when `rm X` then `rename Y
+  X` carried Y's versions after it, or after three re-saves of a new map
+  under the removed name. Removal rows are therefore stored under a name
+  column that query cannot match (`\x1fremoved\x1f` + name), in the same
+  table so every version keeps one number sequence; older builds never read
+  history, so nothing breaks for them. The old trim can still drop a removed
+  map's earlier, non-removal versions, never the removal itself. And `rm`,
+  `rename` and `restore` refuse (a dry run warns) while `~/.rts/live` lists
+  a running `rts mcp` for this project that started before the rts binary's
+  modification time, naming each one's pid and Claude session to restart;
+  `--force` goes ahead.
+- **Two maps under one name.** After `rm X` and `rename Y X`, a bare
+  `restore X` is refused with both maps' versions listed; `--version` picks.
+  `rm` prints its undo with the exact `--version`.
+- **Voices left under a new name.** A rename into a name that holds a
+  removed map's voices is refused unless `--take-voices`, since merging the
+  piles cannot be undone; the dry run says so too, and takes no lock.
 
 ### Limits
 

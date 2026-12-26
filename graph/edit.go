@@ -344,8 +344,12 @@ func carryHistory(tx *sql.Tx, oldName, newName string, caseOnly bool) ([]int64, 
 
 	var newest int64
 	if !caseOnly {
-		if err := tx.QueryRow("SELECT ifnull(max(id), 0) FROM feature_history WHERE name = ? COLLATE NOCASE", newName).Scan(&newest); err != nil {
+		theirs, err := historyOf(tx, newName)
+		if err != nil {
 			return nil, false, err
+		}
+		if len(theirs) > 0 {
+			newest = theirs[len(theirs)-1].ID
 		}
 	}
 	if newest < ids[0] {
@@ -398,7 +402,7 @@ func setRemovedBy(tx *sql.Tx, r historyRow, by string) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec("UPDATE feature_history SET snapshot = ? WHERE id = ?", string(data), r.ID)
+	_, err = tx.Exec("UPDATE feature_history SET name = ?, snapshot = ? WHERE id = ?", storedName(r.Name, by != ""), string(data), r.ID)
 	return err
 }
 
@@ -497,6 +501,12 @@ func Restore(db *sql.DB, idx *index.IndexFile, name string, version int64) (Rest
 	}
 	for i := len(candidates) - 1; i >= 0; i-- {
 		out.Versions = append(out.Versions, candidates[i].version())
+	}
+
+	// Another map has had this name: a bare restore could mean an earlier
+	// version of this map or the removed one, so it must be said which.
+	if id != 0 && version == 0 && last != 0 && len(candidates) > 0 {
+		return fail(&Refused{[]string{twoLives(name, rows, last)}})
 	}
 
 	var chosen *historyRow
@@ -649,6 +659,36 @@ func Restore(db *sql.DB, idx *index.IndexFile, name string, version int64) (Rest
 	out.Category, out.Also = filed.Category, filed.Also
 
 	return out, &Pending{tx}, nil
+}
+
+// twoLives refuses a bare restore of a map whose name an earlier, removed
+// map also had, listing the versions of each.
+func twoLives(name string, rows []historyRow, last int64) string {
+	describe := func(rs []historyRow) string {
+		if len(rs) == 0 {
+			return "none"
+		}
+		parts := make([]string, 0, len(rs))
+		for i := len(rs) - 1; i >= 0; i-- {
+			r := rs[i]
+			kind := "saved"
+			if r.removal() {
+				kind = "removed by " + r.snap.RemovedBy
+			}
+			parts = append(parts, fmt.Sprintf("%d (%s %s)", r.ID, kind, r.ReplacedAt.Local().Format("2006-01-02 15:04")))
+		}
+		return strings.Join(parts, ", ")
+	}
+	var mine, earlier []historyRow
+	for _, r := range rows {
+		if r.ID > last {
+			mine = append(mine, r)
+		} else {
+			earlier = append(earlier, r)
+		}
+	}
+	return fmt.Sprintf("more than one map has been called %q, so say which version to restore: pass --version. This map's earlier versions: %s. Versions of a removed map of that name: %s; restoring one of those needs the name free, so rename or remove this map first",
+		name, describe(mine), describe(earlier))
 }
 
 // versionProblem says why no version fits a restore.

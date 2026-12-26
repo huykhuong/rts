@@ -287,57 +287,85 @@ type Move struct {
 	wrote   bool
 }
 
+// Occupied refuses a move to a name voices are already kept under, those
+// of a removed map of that name: merging the two piles cannot be undone,
+// since nothing records which voice came from which.
+type Occupied struct {
+	Name   string
+	Kept   int // voices already under Name
+	Moving int // voices the move would bring
+}
+
+func (o *Occupied) Error() string {
+	noun, verb := "voices", "are"
+	if o.Kept == 1 {
+		noun, verb = "voice", "is"
+	}
+	return fmt.Sprintf("%d %s %s kept under %q; moving %d more there would merge the two for good", o.Kept, noun, verb, o.Name, o.Moving)
+}
+
 // MoveFeature moves what is kept under old to name, the way record_voices'
 // renamed_from does. A name with no voices moves nothing and writes nothing.
-// A dry run works out the counts and writes nothing.
-func MoveFeature(projectRoot, old, name string, dryRun bool) (*Move, error) {
-	unlock, err := lock(projectRoot)
-	if err != nil {
+// If voices are already kept under name the move is refused with *Occupied
+// unless merge is set. A dry run works out the same answer and touches no
+// file, not even the lock.
+func MoveFeature(projectRoot, old, name string, dryRun, merge bool) (*Move, error) {
+	m := &Move{root: projectRoot, unlock: func() {}}
+	if !dryRun {
+		unlock, err := lock(projectRoot)
+		if err != nil {
+			return nil, err
+		}
+		m.unlock = unlock
+	}
+	fail := func(err error) (*Move, error) {
+		m.unlock()
 		return nil, err
 	}
-	m := &Move{root: projectRoot, unlock: unlock}
 
+	var err error
 	m.before, err = os.ReadFile(Path(projectRoot))
 	switch {
 	case err == nil:
 		m.existed = true
 	case !os.IsNotExist(err):
-		unlock()
-		return nil, err
+		return fail(err)
 	}
 	store, err := Load(projectRoot)
 	if err != nil {
-		unlock()
-		return nil, err
+		return fail(err)
 	}
 
 	from := store.Find(old)
-	if from == nil {
-		return m, nil
+	if from != nil {
+		m.Moved = len(from.Voices)
 	}
-	m.Moved = len(from.Voices)
 	if sameName(old, name) {
-		if from.Name == name {
+		if from == nil || from.Name == name {
 			return m, nil
 		}
 		from.Name = name // a change of letter case only
 	} else {
 		if to := store.Find(name); to != nil {
 			m.Already = len(to.Voices)
+			if !merge {
+				return fail(&Occupied{Name: to.Name, Kept: m.Already, Moving: m.Moved})
+			}
+		}
+		if from == nil {
+			return m, nil
 		}
 		var refusal Refusal
 		store.rename(old, name, &refusal)
 		if len(refusal.Problems) > 0 {
-			unlock()
-			return nil, &refusal
+			return fail(&refusal)
 		}
 	}
 	if dryRun {
 		return m, nil
 	}
 	if err := write(projectRoot, store); err != nil {
-		unlock()
-		return nil, err
+		return fail(err)
 	}
 	m.wrote = true
 	return m, nil

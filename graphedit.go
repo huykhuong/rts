@@ -5,18 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"rts/graph"
 	"rts/index"
+	"rts/mcp"
 	"rts/voice"
 )
 
-const graphEditUsage = "Usage: rts graph rm [--dry-run] NAME...\n" +
-	"       rts graph rename [--dry-run] [--keep-old-name] OLD NEW\n" +
-	"       rts graph restore [--dry-run] NAME [--version N]\n" +
-	"Quote each name that has spaces: rts graph rm \"old board editor\"\n"
+const graphEditUsage = "Usage: rts graph rm [--dry-run] [--force] NAME...\n" +
+	"       rts graph rename [--dry-run] [--force] [--keep-old-name] [--take-voices] OLD NEW\n" +
+	"       rts graph restore [--dry-run] [--force] NAME [--version N]\n" +
+	"Quote each name that has spaces: rts graph rm \"old board editor\"\n" +
+	"--force goes ahead while sessions started before this rts was installed are open.\n" +
+	"--take-voices lets a rename take the voices a removed map left under the new name.\n"
 
 // liveNote is printed after every change: what a running session sees.
 const liveNote = "Running `rts mcp` servers read graph.db and voices.json on every call, so open sessions see this now; no restart is needed.\n"
@@ -46,7 +52,7 @@ func runGraphEdit(root string, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	var dryRun, keepOld, onlyNames bool
+	var dryRun, keepOld, takeVoices, force, onlyNames bool
 	var version int64
 	var names []string
 	for i := 1; i < len(args); i++ {
@@ -58,8 +64,12 @@ func runGraphEdit(root string, args []string, stdout, stderr io.Writer) int {
 			onlyNames = true
 		case a == "--dry-run":
 			dryRun = true
+		case a == "--force":
+			force = true
 		case a == "--keep-old-name" && cmd == "rename":
 			keepOld = true
+		case a == "--take-voices" && cmd == "rename":
+			takeVoices = true
 		case (a == "--version" || strings.HasPrefix(a, "--version=")) && cmd == "restore":
 			v := strings.TrimPrefix(a, "--version=")
 			if a == "--version" {
@@ -88,6 +98,15 @@ func runGraphEdit(root string, args []string, stdout, stderr io.Writer) int {
 		return usage()
 	}
 
+	if stale := olderServers(root); len(stale) > 0 && !force {
+		msg := staleServersMessage(stale)
+		if !dryRun {
+			fmt.Fprintf(stderr, "%s nothing was changed: %s", tag, msg)
+			return 1
+		}
+		fmt.Fprintf(stderr, "%s warning: the real run will be refused: %s", tag, msg)
+	}
+
 	db, err := graph.OpenExisting(root)
 	if err != nil {
 		fmt.Fprintln(stderr, "No features are mapped in this project yet.")
@@ -100,7 +119,7 @@ func runGraphEdit(root string, args []string, stdout, stderr io.Writer) int {
 	case "rm":
 		return graphRemove(root, db, names, dryRun, tag, stdout, stderr)
 	case "rename":
-		return graphRename(root, db, idx, names[0], names[1], keepOld, dryRun, tag, stdout, stderr)
+		return graphRename(root, db, idx, names[0], names[1], keepOld, takeVoices, dryRun, tag, stdout, stderr)
 	default:
 		return graphRestore(root, db, idx, names[0], version, dryRun, tag, stdout, stderr)
 	}
@@ -169,7 +188,7 @@ func graphRemove(root string, db *sql.DB, names []string, dryRun bool, tag strin
 		if voices[i] != "" {
 			fmt.Fprintf(stdout, "  %s\n", voices[i])
 		}
-		fmt.Fprintf(stdout, "  Undo: rts graph restore %q\n", r.Name)
+		fmt.Fprintf(stdout, "  Undo: rts graph restore %q --version %d\n", r.Name, r.Version)
 	}
 	if dryRun {
 		fmt.Fprintln(stdout, "Dry run: nothing was changed.")
@@ -179,15 +198,21 @@ func graphRemove(root string, db *sql.DB, names []string, dryRun bool, tag strin
 	return 0
 }
 
-func graphRename(root string, db *sql.DB, idx *index.IndexFile, oldName, newName string, keepOld, dryRun bool, tag string, stdout, stderr io.Writer) int {
+func graphRename(root string, db *sql.DB, idx *index.IndexFile, oldName, newName string, keepOld, takeVoices, dryRun bool, tag string, stdout, stderr io.Writer) int {
 	r, pending, err := graph.Rename(db, idx, oldName, newName, keepOld)
 	if err != nil {
 		return refused(stderr, tag, err)
 	}
 	// voices.json is changed while the graph's transaction is still open,
 	// and put back if the transaction then fails to commit.
-	move, err := voice.MoveFeature(root, r.Old, r.New, dryRun)
-	if err != nil {
+	move, err := voice.MoveFeature(root, r.Old, r.New, dryRun, takeVoices)
+	var occupied *voice.Occupied
+	switch {
+	case errors.As(err, &occupied):
+		pending.Rollback()
+		fmt.Fprintf(stderr, "%s nothing was changed: %v (left by a map of that name that was removed). Pass --take-voices to make them this map's.\n", tag, err)
+		return 1
+	case err != nil:
 		pending.Rollback()
 		fmt.Fprintf(stderr, "%s could not move the voices: %v; nothing was changed\n", tag, err)
 		return 1
@@ -226,11 +251,10 @@ func graphRename(root string, db *sql.DB, idx *index.IndexFile, oldName, newName
 		fmt.Fprintf(stdout, "  %s %scarried\n", plural(r.Nudges, "nudge", "nudges"), would)
 	}
 	if move.Moved > 0 {
-		line := fmt.Sprintf("  %s %smoved to the new name", plural(move.Moved, "voice", "voices"), would)
-		if move.Already > 0 {
-			line += fmt.Sprintf(", joining %s already kept under it", plural(move.Already, "voice", "voices"))
-		}
-		fmt.Fprintln(stdout, line)
+		fmt.Fprintf(stdout, "  %s %smoved to the new name\n", plural(move.Moved, "voice", "voices"), would)
+	}
+	if move.Already > 0 {
+		fmt.Fprintf(stdout, "  the map %stakes the %s already kept under %q; renaming back will not separate them\n", would, plural(move.Already, "voice", "voices"), r.New)
 	}
 	if r.DroppedAlias != "" {
 		fmt.Fprintf(stdout, "  %q was one of its other names; it is the map's name now\n", r.DroppedAlias)
@@ -334,4 +358,76 @@ func oneLineSummary(s string, max int) string {
 		return string(r[:max-1]) + "…"
 	}
 	return s
+}
+
+// executableTime is when the running rts binary was built or installed: its
+// file's modification time.
+var executableTime = func() (time.Time, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return time.Time{}, err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	info, err := os.Stat(exe)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return info.ModTime(), nil
+}
+
+// olderServers lists the running `rts mcp` servers for this project that
+// started before this binary was written, so may run an older build. Such a
+// build trims a map's saved versions without knowing about removals; the
+// commands that keep those versions refuse to run beside it.
+func olderServers(root string) []mcp.LiveServer {
+	built, err := executableTime()
+	if err != nil {
+		return nil
+	}
+	built = built.Truncate(time.Second) // Started has whole seconds
+	var out []mcp.LiveServer
+	for _, s := range mcp.RunningServers() {
+		if !sameDir(s.Root, root) {
+			continue
+		}
+		started, err := time.Parse(time.RFC3339, s.Started)
+		if err != nil || started.Before(built) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func sameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	canon := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		return filepath.Clean(p)
+	}
+	return canon(a) == canon(b)
+}
+
+func staleServersMessage(servers []mcp.LiveServer) string {
+	built, _ := executableTime()
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s for this project started before this rts was installed (%s) and may still run an older build, whose trim of saved versions can delete the copies rm, rename and restore keep.\nRestart these Claude Code sessions first:\n",
+		plural(len(servers), "`rts mcp` server", "`rts mcp` servers"), built.Local().Format("2006-01-02 15:04"))
+	for _, s := range servers {
+		line := fmt.Sprintf("  pid %d, started %s", s.PID, s.Started)
+		if s.ClaudeSession != "" {
+			line += ", Claude session " + s.ClaudeSession
+		}
+		if s.Session != "" {
+			line += ", rts session " + s.Session
+		}
+		b.WriteString(line + "\n")
+	}
+	b.WriteString("or pass --force to go ahead anyway.\n")
+	return b.String()
 }
