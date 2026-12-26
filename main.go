@@ -15,6 +15,7 @@ import (
 	"rts/mcp"
 	"rts/secrets"
 	"rts/tool"
+	"rts/voice"
 )
 
 var buildTime = "unknown"
@@ -68,6 +69,14 @@ func main() {
 		return
 	}
 
+	// `rts voices` — what colleagues said, as record_voices keeps it. These
+	// are people's words, so the person whose machine they are on can see all
+	// of them and delete any one without asking a model.
+	if len(os.Args) > 1 && os.Args[1] == "voices" {
+		runVoices(os.Args[2:])
+		return
+	}
+
 	// `rts graph` — the feature maps sessions have saved. graph.db is SQLite
 	// and cannot be read in an editor, so this is how a person looks at it.
 	if len(os.Args) > 1 && os.Args[1] == "graph" {
@@ -93,6 +102,8 @@ func main() {
 		fmt.Println("  rts brief          Print what a new session is handed at startup")
 		fmt.Println("  rts insights       List the findings recorded for this project")
 		fmt.Println("  rts insights rm ID Remove a finding that turned out to be wrong")
+		fmt.Println("  rts voices list    List what colleagues said about each feature (or name one)")
+		fmt.Println("  rts voices remove ID  Delete one of them")
 		fmt.Println("  rts graph [NAME]   List the mapped features, or print one")
 		fmt.Println("  rts doctor         Health check")
 		fmt.Println("  rts mcp            Run the MCP server (invoked by Claude Code)")
@@ -364,4 +375,70 @@ func runInsights(args []string) {
 		}
 		fmt.Printf("     recorded %s\n\n", in.RecordedAt.Local().Format("2006-01-02 15:04"))
 	}
+}
+
+func runVoices(args []string) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[rts voices] error: %v\n", err)
+		os.Exit(1)
+	}
+	root := index.ResolveRoot(cwd)
+
+	command := "list"
+	if len(args) > 0 {
+		command, args = args[0], args[1:]
+	}
+
+	switch {
+	case command == "remove" && len(args) == 1:
+		removed, err := voice.Remove(root, args[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[rts voices] error: %v\n", err)
+			os.Exit(1)
+		}
+		if removed == nil {
+			fmt.Printf("No voice with id %q.\n", args[0])
+			return
+		}
+		fmt.Printf("Removed %s.\n", removed.ID)
+
+	case command == "list":
+		store, err := voice.Load(root)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[rts voices] error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(cliRedactor().Redact(listVoices(store, root, strings.Join(args, " "))))
+
+	default:
+		fmt.Fprintln(os.Stderr, "Usage: rts voices list [feature]\n       rts voices remove <id>")
+		os.Exit(1)
+	}
+}
+
+// listVoices renders one feature's voices, or every feature's, with none
+// left out: this is where a person looks for the one to remove.
+func listVoices(store *voice.Store, root, feature string) string {
+	var maps []string
+	db, err := graph.OpenExisting(root)
+	if err == nil {
+		maps, err = graph.Names(db)
+		_ = db.Close()
+	}
+	mapsKnown := err == nil || os.IsNotExist(err)
+
+	if feature != "" {
+		text, _ := store.Answer(feature, maps, mapsKnown, 0)
+		return text
+	}
+	if len(store.Features) == 0 {
+		return "No voices are kept for this project yet.\n"
+	}
+	var parts []string
+	for _, f := range store.Features {
+		text, _ := store.Answer(f.Name, maps, mapsKnown, 0)
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, "\n")
 }
