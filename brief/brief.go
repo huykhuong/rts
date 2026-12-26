@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"rts/graph"
 	"rts/index"
@@ -111,13 +112,17 @@ func Render(projectRoot string, opts Options) string {
 	// and saves anything longer to a file, previewing just its start. At
 	// 12,481 characters steroidd's brief was cut there, and its sessions
 	// never saw the "Mapped features" list below the layout table.
-	render := func(maxFindings int, layout bool) string {
+	render := func(step trim, layout bool) string {
 		var buf strings.Builder
 		if pm != nil {
 			renderMap(&buf, pm)
 		}
-		renderFeatures(&buf, features)
-		renderFindings(&buf, findings, maxFindings)
+		if features.tree != nil {
+			renderCategories(&buf, features.tree, step.noteChars, opts.Full)
+		} else {
+			renderFeatures(&buf, features)
+		}
+		renderFindings(&buf, findings, step.findings, step.titlesOnly)
 		if pm != nil {
 			renderStaleness(&buf, projectRoot, pm, opts)
 		}
@@ -131,21 +136,47 @@ func Render(projectRoot string, opts Options) string {
 		return buf.String()
 	}
 
-	full := render(maxRenderedInsights, true)
+	full := render(trim{findings: maxRenderedInsights}, true)
 	if opts.Full || len(full) <= briefBudget {
 		return full
 	}
 
 	// Over budget: drop the layout (project_map has it), then show fewer
 	// findings, until it fits.
-	for _, n := range []int{maxRenderedInsights, 6, 3, 0} {
-		text := render(n, false)
-		if len(text) <= briefBudget || n == 0 {
-			return text + "\n(Folder layout and the most-read and largest files are left out to keep this short: call project_map for them.)\n"
+	steps := []trim{{findings: maxRenderedInsights}, {findings: 6}, {findings: 3}, {findings: 0}}
+	fits := func(text string) bool { return len(text) <= briefBudget }
+	if features.tree != nil {
+		// A category tree is how a session finds its map, and with its scope
+		// notes it is most of the budget. The findings give way first, down
+		// to their titles, and the notes are cut only once no finding fits.
+		// This brief sits near the budget by design, so the closing line is
+		// counted too.
+		steps = []trim{
+			{findings: maxRenderedInsights}, {findings: 6}, {findings: 3},
+			{findings: maxRenderedInsights, titlesOnly: true}, {findings: 6, titlesOnly: true}, {findings: 3, titlesOnly: true},
+			{findings: 0}, {noteChars: 120}, {noteChars: 60}, {noteChars: -1},
+		}
+		fits = func(text string) bool { return len(text)+len(trimmedNote) <= briefBudget }
+	}
+	var text string
+	for _, step := range steps {
+		if text = render(step, false); fits(text) {
+			break
 		}
 	}
-	return full
+	return text + trimmedNote
 }
+
+// trim is one step of fitting the brief into its budget: how many findings
+// to show, whether as titles only, and how far to cut the category notes (0
+// whole, -1 left out).
+type trim struct {
+	findings   int
+	titlesOnly bool
+	noteChars  int
+}
+
+const trimmedNote = "\n(Folder layout and the most-read and largest files are left out to keep this short: call project_map for them.)\n"
 
 // briefBudget keeps the brief under the size Claude Code shows in full for a
 // SessionStart hook (about 10,000 characters), with room to spare. A
@@ -204,10 +235,12 @@ func renderLayout(buf *strings.Builder, pm *index.ProjectMap) {
 	}
 }
 
-// featureList is what the brief shows of the feature maps.
+// featureList is what the brief shows of the feature maps: the project's
+// category tree when it has one, and the most recent maps when not.
 type featureList struct {
 	shown []graph.Summary
 	total int
+	tree  *graph.Tree
 }
 
 // loadFeatures reads the feature list without ever creating a graph: the brief
@@ -218,6 +251,12 @@ func loadFeatures(projectRoot, checkout string) featureList {
 		return featureList{}
 	}
 	defer func() { _ = db.Close() }()
+
+	// A categorized project lists no map by name, so no member file is
+	// hashed for "changed since" either.
+	if tree, err := graph.LoadTree(db); err == nil && tree != nil {
+		return featureList{total: tree.Total, tree: tree}
+	}
 
 	shown, total, err := graph.Recent(db, projectRoot, checkout, listAllFeaturesUpTo+1)
 	if err != nil {
@@ -262,10 +301,73 @@ func renderFeatures(buf *strings.Builder, features featureList) {
 	}
 }
 
+// renderCategories shows the category tree in place of the list of maps:
+// every category and subcategory with its scope note and how many maps it
+// holds. A session picks the category by meaning and asks touchpoints for
+// its maps, which finds the right map where a guessed word does not.
+//
+// noteChars cuts each scope note to that many characters, and -1 leaves the
+// notes out, for a brief that does not fit otherwise; 0 shows them whole.
+// listMaps adds each category's maps by name, for project_map.
+func renderCategories(buf *strings.Builder, tree *graph.Tree, noteChars int, listMaps bool) {
+	fmt.Fprintf(buf, "\n--- Mapped features (%d) ---\n", tree.Total)
+	buf.WriteString("The maps are filed in the categories below, the project's index of its feature maps.\n" +
+		"Call touchpoints with a category name to list its maps, then with a map's name to open it.\n" +
+		"A new map is saved with record_feature and the category it belongs in.\n\n")
+
+	line := func(indent, name string, count int, note string) {
+		fmt.Fprintf(buf, "%s%s (%d)", indent, name, count)
+		switch {
+		case noteChars < 0 || note == "":
+		case noteChars > 0:
+			fmt.Fprintf(buf, " — %s", cut(note, noteChars))
+		default:
+			fmt.Fprintf(buf, " — %s", note)
+		}
+		buf.WriteString("\n")
+	}
+	maps := func(indent string, ms []graph.FiledMap) {
+		if !listMaps {
+			return
+		}
+		for _, m := range ms {
+			name := m.Name
+			if m.Also {
+				name += " (also listed here)"
+			}
+			fmt.Fprintf(buf, "%s%s\n", indent, name)
+		}
+	}
+	for _, c := range tree.Top {
+		line("  ", c.Name, c.Count(), c.Description)
+		maps("    ", c.Maps)
+		for _, s := range c.Subs {
+			line("    ", s.Name, s.Count(), s.Description)
+			maps("      ", s.Maps)
+		}
+	}
+	if len(tree.Unfiled) > 0 {
+		line("  ", graph.UnfiledName, len(tree.Unfiled), "saved without a category")
+		maps("    ", tree.Unfiled)
+	}
+}
+
+// cut shortens s to at most n bytes on a rune boundary, marking the cut.
+func cut(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	end := n - len("…")
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return strings.TrimRight(s[:end], " ") + "…"
+}
+
 // renderFindings prints the recorded notes under a label that cannot be
 // misread. The caveat is attached to the section rather than repeated per
 // line: a warning printed on every row is one nobody reads.
-func renderFindings(buf *strings.Builder, findings []insight.Insight, limit int) {
+func renderFindings(buf *strings.Builder, findings []insight.Insight, limit int, titlesOnly bool) {
 	if len(findings) == 0 {
 		return
 	}
@@ -281,8 +383,14 @@ func renderFindings(buf *strings.Builder, findings []insight.Insight, limit int)
 		"check, never as evidence to cite. Correct a wrong one with record_insight\n" +
 		"(supersedes), don't argue with it.\n\n")
 
+	if titlesOnly {
+		buf.WriteString("Titles only, to keep this short: project_map shows each in full.\n\n")
+	}
 	for _, in := range shown {
 		fmt.Fprintf(buf, "  [%s] %s\n", in.ID, in.Title)
+		if titlesOnly {
+			continue
+		}
 		if body := preview(in.Body); body != "" {
 			fmt.Fprintf(buf, "       %s\n", body)
 		}

@@ -55,7 +55,29 @@ func handleRecordFeature(args map[string]json.RawMessage, id json.RawMessage, ro
 		return
 	}
 
-	if problems := graph.Resolve(root, checkoutRoot, idx, &f); len(problems) > 0 {
+	filing, err := filingArgs(args)
+	if err != nil {
+		sendError(id, err.Error())
+		return
+	}
+	f.Filing = filing
+
+	problems := graph.Resolve(root, checkoutRoot, idx, &f)
+	// Where the map is filed is checked with its names, so one refusal lists
+	// both. A project with no graph yet has no categories to check against,
+	// and a refused map must not leave an empty graph behind.
+	if existing, err := graph.OpenExisting(root); err == nil {
+		more, err := graph.CheckFiling(existing, &f)
+		_ = existing.Close()
+		if err != nil {
+			sendError(id, fmt.Sprintf("Could not read the categories: %v", err))
+			return
+		}
+		problems = append(problems, more...)
+	} else {
+		f.Filing = nil
+	}
+	if len(problems) > 0 {
 		var buf strings.Builder
 		fmt.Fprintf(&buf, "Nothing was saved. Fix these and send the whole map again:\n")
 		for _, p := range problems {
@@ -110,6 +132,16 @@ func handleRecordFeature(args map[string]json.RawMessage, id json.RawMessage, ro
 	if replaced {
 		buf.WriteString("The previous map was kept in history.\n")
 	}
+	if primary, also, err := graph.FiledUnder(db, f.Name); err == nil && primary != "" {
+		fmt.Fprintf(&buf, "Filed under %s", primary)
+		if len(also) > 0 {
+			fmt.Fprintf(&buf, " (also listed in %s)", strings.Join(also, "; "))
+		}
+		buf.WriteString(".\n")
+	} else if has, err := graph.HasCategories(db); err == nil && has {
+		// An update to a map saved before categories keeps having none.
+		fmt.Fprintf(&buf, "It is listed under %q: save it again with a category to file it.\n", graph.UnfiledName)
+	}
 	buf.WriteString("Later sessions get it from touchpoints, and see it listed at startup.\n")
 	text := buf.String()
 
@@ -121,6 +153,34 @@ func handleRecordFeature(args map[string]json.RawMessage, id json.RawMessage, ro
 	})
 
 	sendText(id, text)
+}
+
+// filingArgs reads record_feature's category and also. Both are category
+// references, and a category's name may hold a comma, so also is taken as
+// an array, or as one name, never split on commas the way other list
+// arguments are. An absent also keeps the map's current also-listings; an
+// empty one clears them.
+func filingArgs(args map[string]json.RawMessage) (*graph.Filing, error) {
+	filing := &graph.Filing{}
+	if raw, ok := args["category"]; ok {
+		if err := json.Unmarshal(raw, &filing.Category); err != nil {
+			return nil, fmt.Errorf(`"category" must be a string, a category name like "Billing" or "Billing / Invoices": %v`, err)
+		}
+	}
+	if raw, ok := args["also"]; ok {
+		filing.SetAlso = true
+		if err := json.Unmarshal(raw, &filing.Also); err != nil {
+			var one string
+			if err := json.Unmarshal(raw, &one); err != nil {
+				return nil, fmt.Errorf(`"also" must be an array of category names: %v`, err)
+			}
+			filing.Also = nil
+			if strings.TrimSpace(one) != "" {
+				filing.Also = []string{one}
+			}
+		}
+	}
+	return filing, nil
 }
 
 func checkoutOrRoot(root string) string {
@@ -168,12 +228,15 @@ func handleTouchpoints(args map[string]json.RawMessage, id json.RawMessage, root
 		Tool:             "touchpoints",
 		Name:             name,
 		Answer:           touchpointsAnswer(text, shown),
+		Matches:          len(shown.CategoryMaps),
 		ResponseChars:    len(text),
 		RelatedShown:     shown.Related,
 		FollowedRelated:  logger.followTouchpoints(name, shown),
 		CodeLinksShown:   shown.CodeLinks,
-		FollowedCodeLink: codeFollowsOf(logger).follow(logger, name, shown),
+		FollowedCodeLink: codeFollowsOf(logger).follow(logger, name, shown.CodeLinks, shown.Map),
 		CodeFilesScanned: shown.CodeScanned,
+		Category:         shown.Category,
+		FollowedCategory: categoryFollowsOf(logger).follow(logger, name, shown.CategoryMaps, shown.Category),
 		ElapsedMs:        int(time.Since(start).Milliseconds()),
 	})
 
@@ -181,14 +244,19 @@ func handleTouchpoints(args map[string]json.RawMessage, id json.RawMessage, root
 }
 
 // codeFollows follows the "Code links" section through a session the way
-// EventLogger.followTouchpoints follows "Related maps", kept apart so each
-// section's pointers are counted on their own. It is keyed by the session's
-// logger: Serve makes one per server process, and one process is one
-// session.
-var codeFollows sync.Map // *EventLogger -> *linkFollows
+// EventLogger.followTouchpoints follows "Related maps", and categoryFollows
+// the maps a category listing named, each kept apart so each kind of
+// pointer is counted on its own. They are keyed by the session's logger:
+// Serve makes one per server process, and one process is one session.
+var codeFollows, categoryFollows sync.Map // *EventLogger -> *linkFollows
 
 func codeFollowsOf(logger *EventLogger) *linkFollows {
 	l, _ := codeFollows.LoadOrStore(logger, &linkFollows{})
+	return l.(*linkFollows)
+}
+
+func categoryFollowsOf(logger *EventLogger) *linkFollows {
+	l, _ := categoryFollows.LoadOrStore(logger, &linkFollows{})
 	return l.(*linkFollows)
 }
 
@@ -199,10 +267,12 @@ type linkFollows struct {
 }
 
 // follow notes a touchpoints call that asked for query and was answered
-// with shown, and returns the map whose code links named query earlier in
-// this session, or "". As with related maps, only the first ask after a map
-// is named counts, and a map asked for before it was named never does.
-func (l *linkFollows) follow(logger *EventLogger, query string, shown graph.Shown) string {
+// with an answer that named the maps in names, and returns what named query
+// earlier in this session (the map whose code links did, or the category
+// whose listing did), or "". from is what this answer was: the map or the
+// category. As with related maps, only the first ask after a map is named
+// counts, and a map asked for before it was named never does.
+func (l *linkFollows) follow(logger *EventLogger, query string, names []string, from string) string {
 	if logger.disabled {
 		return ""
 	}
@@ -214,14 +284,14 @@ func (l *linkFollows) follow(logger *EventLogger, query string, shown graph.Show
 	}
 
 	key := foldName(query)
-	from := l.pointedAt[key]
+	pointer := l.pointedAt[key]
 	delete(l.pointedAt, key)
 	l.asked[key] = true
 
-	for _, name := range shown.CodeLinks {
+	for _, name := range names {
 		if k := foldName(name); !l.asked[k] {
-			l.pointedAt[k] = shown.Map
+			l.pointedAt[k] = from
 		}
 	}
-	return from
+	return pointer
 }

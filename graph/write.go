@@ -53,6 +53,10 @@ type Feature struct {
 	// since.
 	Branch string
 
+	// Filing is where record_feature was asked to file the map; nil leaves
+	// its categories as they are. See CheckFiling.
+	Filing *Filing `json:"-"`
+
 	// refPaths is the file each resolved ref was found in, members and edge
 	// ends alike. Record keeps it in the refs table, which is how Prune can
 	// tell branch-only code that still exists from code that is gone.
@@ -529,6 +533,11 @@ func Record(db *sql.DB, f Feature) (replaced bool, err error) {
 	}
 	for ref, path := range f.refPaths {
 		if _, err := tx.Exec("INSERT INTO refs (ref, path) VALUES (?, ?) ON CONFLICT(ref) DO UPDATE SET path = excluded.path", ref, path); err != nil {
+			return false, err
+		}
+	}
+	if f.Filing != nil {
+		if err := applyFiling(tx, id, *f.Filing); err != nil {
 			return false, err
 		}
 	}
