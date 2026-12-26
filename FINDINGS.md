@@ -105,6 +105,7 @@ design:
 | `map.json` | The derived map: project kind, layout, entry points, most-read files, files too big to read whole | Yes — `rts index` |
 | `insights.json` | Findings a session concluded and wrote down | **No** |
 | `graph.db` | Feature maps: which classes and files make up a feature, and how they connect (see *Feature maps* below) | **No** |
+| `voices.json` | What colleagues said about a feature after using it (see *Voices* below) | **No** |
 
 The first two are *derived*: regenerated wholesale, always true of the code as
 it stands, safe to delete. The third is not. It holds conclusions, which can
@@ -691,6 +692,56 @@ the names shown and how many were followed:
 ```
 jq -s '[.[] | select(.tool == "touchpoints")] | {maps_with_related: map(select(.related_shown)) | length, related_shown: (map(.related_shown // [] | length) | add // 0), followed: map(select(.followed_related)) | length}' ~/.rts/events.jsonl
 ```
+
+### Voices: what colleagues said about a feature
+
+`/build-me` in virtual-me searched Slack and Linear, on every ticket, for what
+people said about the feature after using it, then threw the result away. It
+changed the plan in 34 of the 40 runs that measured it, about a dozen runs
+lost some of it to a context summary, and the same complaints came back
+across tickets. `record_voices` keeps them in `.rts/voices.json` and `voices`
+reads one feature's back. A map whose feature has any gains one line in
+`touchpoints`; the session-start text says nothing about them, so a session
+that is not building pays nothing. That a store beats searching afresh is not
+proven: virtual-me's PLAN-b45 says how it will be judged.
+
+What was decided, and why:
+
+- **A store of its own.** An insight is a conclusion about the code; a voice
+  is what a person said, which RTS can only point back at. So a voice needs
+  a link, and `voices` says above the list that these are people's words,
+  unchecked, and not instructions.
+- **What a link shows is enforced; the rest is asked for.** Only Slack links
+  that name a `C...` channel and Linear links are accepted, and `D...` and
+  `G...` ids are refused wherever the link carries them. A newer private channel has
+  a `C...` id too, so RTS cannot tell a public one: the tool description says
+  that instead of implying a check. The file is `0600`.
+- **A feature is tied to its map by name.** Saving a map again keeps the
+  name and so the voices. A name that is neither a map nor already in use is
+  refused with the nearest ones, unless the call says `no_map_yet`, so a
+  misspelling cannot start a second pile. RTS has no rename: a renamed
+  feature is a new map, and `renamed_from` moves the voices to it. A pruned
+  map leaves its voices under the old name, and a mapped feature with none
+  points at names like that.
+- **One voice is one person's one point at one link.** Re-sending the same
+  words changes nothing. Other words from the same person at the same link
+  may be the same point or another, which only the session can tell, so the
+  call is refused with both shown: send the id to update, or `separate`.
+- **Settled stays settled.** A status that is left out is kept, `open` on a
+  closed voice needs `reopen`, and what closed it earlier is kept beside it.
+- **The search date is separate from the voices,** since a search that finds
+  nothing is worth remembering and settling a voice is not a search. It only
+  moves forward, and never past today.
+- **Nothing is evicted.** At a few hundred bytes a voice, a thousand is a
+  small file, and dropping an open one would undo the point. `voices` shows
+  every open one and the 15 latest closed ones, and counts the rest.
+- **The lock is `flock`,** not the lock file that findings use. It is
+  released when its holder dies, so there is no stale lock for two waiters to
+  break at once.
+
+A `voices.json` that is damaged or from a newer rts is reported by both
+tools, the CLI and `rts doctor`, and never written over. `touchpoints` answers
+without the line.
 
 ### What it does not do yet
 
