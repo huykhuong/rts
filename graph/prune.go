@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"rts/index"
 )
@@ -85,10 +86,24 @@ func Prune(db *sql.DB, projectRoot string, idx *index.IndexFile) (PruneResult, e
 		return res, err
 	}
 
+	var gone []string
+	goneSet := map[string]bool{}
 	for _, ref := range refs {
-		if exists(ref) {
-			continue
+		if !exists(ref) {
+			gone = append(gone, ref)
+			goneSet[ref] = true
 		}
+	}
+
+	// A map about to lose every member goes too. It is saved first, as `rts
+	// graph rm` saves one, so `rts graph restore` can bring it back.
+	if len(gone) > 0 {
+		if err := snapshotEmptied(tx, goneSet); err != nil {
+			return res, err
+		}
+	}
+
+	for _, ref := range gone {
 		if _, err := tx.Exec("DELETE FROM refs WHERE ref = ?", ref); err != nil {
 			return res, err
 		}
@@ -115,6 +130,52 @@ func Prune(db *sql.DB, projectRoot string, idx *index.IndexFile) (PruneResult, e
 	res.Features = int(n)
 
 	return res, tx.Commit()
+}
+
+// snapshotEmptied saves, as a removal, every map whose members are all in
+// gone.
+func snapshotEmptied(tx *sql.Tx, gone map[string]bool) error {
+	rows, err := tx.Query("SELECT feature_id, ref FROM members ORDER BY feature_id")
+	if err != nil {
+		return err
+	}
+	kept := map[int64]bool{}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var ref string
+		if err := rows.Scan(&id, &ref); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if _, seen := kept[id]; !seen {
+			kept[id] = false
+			ids = append(ids, id)
+		}
+		if !gone[ref] {
+			kept[id] = true
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, id := range ids {
+		if kept[id] {
+			continue
+		}
+		s, err := takeSnapshot(tx, id)
+		if err != nil {
+			return err
+		}
+		s.RemovedBy = removedByIndex
+		if _, err := addHistory(tx, s.Name, s, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func distinct(tx *sql.Tx, query string) ([]string, error) {

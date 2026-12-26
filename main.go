@@ -116,6 +116,12 @@ func main() {
 		fmt.Println("  rts voices list    List what colleagues said about each feature (or name one)")
 		fmt.Println("  rts voices remove ID  Delete one of them")
 		fmt.Println("  rts graph [NAME]   List the mapped features, or print one")
+		fmt.Println("  rts graph rm [--dry-run] [--force] NAME...")
+		fmt.Println("                     Remove maps (each saved first, so restore brings it back)")
+		fmt.Println("  rts graph rename [--dry-run] [--force] [--keep-old-name] [--take-voices] OLD NEW")
+		fmt.Println("                     Rename a map, carrying its history, nudges and voices")
+		fmt.Println("  rts graph restore [--dry-run] [--force] NAME [--version N]")
+		fmt.Println("                     Bring back a removed map, or an earlier version of one")
 		fmt.Println("  rts categories import [--dry-run] FILE")
 		fmt.Println("                     Replace the category tree the maps are filed in")
 		fmt.Println("  rts categories export")
@@ -273,6 +279,11 @@ func runGraph(args []string) {
 	}
 	root := index.ResolveRoot(cwd)
 	checkout := index.CheckoutRoot(cwd)
+
+	// rm, rename and restore change maps; any other words name one to print.
+	if isGraphEdit(args) {
+		os.Exit(runGraphEdit(root, args, os.Stdout, os.Stderr))
+	}
 
 	db, err := graph.OpenExisting(root)
 	if err != nil {

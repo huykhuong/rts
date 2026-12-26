@@ -2,7 +2,6 @@ package graph
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -480,6 +479,11 @@ func Record(db *sql.DB, f Feature) (replaced bool, err error) {
 	err = tx.QueryRow("SELECT id FROM features WHERE name = ?", f.Name).Scan(&id)
 	switch {
 	case err == sql.ErrNoRows:
+		// Versions kept under the name are of a map that is gone; mark where
+		// they end, so restore never reads them as this map's.
+		if err := closeLife(tx, f.Name); err != nil {
+			return false, err
+		}
 		res, err := tx.Exec("INSERT INTO features (name, summary, updated_at, session, branch) VALUES (?, ?, ?, ?, ?)", f.Name, f.Summary, now, f.Session, f.Branch)
 		if err != nil {
 			return false, err
@@ -491,21 +495,14 @@ func Record(db *sql.DB, f Feature) (replaced bool, err error) {
 		return false, err
 	default:
 		replaced = true
-		old, err := load(tx, id)
-		if err != nil {
-			return false, err
-		}
-		snapshot, err := json.Marshal(old)
-		if err != nil {
-			return false, err
-		}
-		if _, err := tx.Exec("INSERT INTO feature_history (name, snapshot, replaced_at) VALUES (?, ?, ?)", old.Name, string(snapshot), now); err != nil {
-			return false, err
-		}
 		// Keep the last few versions, enough to undo a bad rewrite or two;
-		// every re-save would otherwise add one forever.
-		if _, err := tx.Exec(`DELETE FROM feature_history WHERE name = ?1 COLLATE NOCASE AND id NOT IN (
-			SELECT id FROM feature_history WHERE name = ?1 COLLATE NOCASE ORDER BY id DESC LIMIT ?2)`, old.Name, maxHistory); err != nil {
+		// every re-save would otherwise add one forever. The snapshot holds
+		// the filing and other names too, so a restore puts them back.
+		old, err := takeSnapshot(tx, id)
+		if err != nil {
+			return false, err
+		}
+		if _, err := addHistory(tx, old.Name, old, now); err != nil {
 			return false, err
 		}
 		for _, stmt := range []string{

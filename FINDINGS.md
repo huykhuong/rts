@@ -1658,3 +1658,98 @@ name by construction, which is the case word search was good at; PR #20's
 blind test (48% top-3) measured the case it was not, and categories remain
 the answer there. Gains in top-1 came mostly from the shorter-name tie-break.
 A search over steroidd's 163 maps takes about 13 ms, against 6 ms before.
+
+## Removing, renaming and restoring maps
+
+A map's name is its key, and until now nothing could rename or delete one: a
+map went only when `rts index` pruned it for having no members. A cleanup of
+real maps (retire maps for deleted code, merge duplicates, fix misleading
+names) needs all three, and needs each to be undoable.
+
+### What was built
+
+- **`rts graph rm [--dry-run] NAME...`** saves each map to `feature_history`
+  as a removal, then deletes it with its members, connections, notes,
+  category filings, other names, the nudges that name it, and the `refs`
+  rows no other map uses. Every name must be a map's own name (an other name
+  is refused with the map it belongs to), or nothing is removed; all names go
+  in one transaction.
+- **`rts graph rename [--dry-run] [--keep-old-name] OLD NEW`** changes
+  `features.name`. What is keyed by the map's id (members, connections,
+  notes, filings, other names) stays with it; `feature_history` rows, nudges
+  and `.rts/voices.json` (the move `record_voices`' `renamed_from` makes) are
+  carried. NEW passes the checks a new map's name does, case ignored: not
+  another map's name or other name, not a category's name or path. If NEW is
+  one of the map's own other names it becomes the name and stops being an
+  other name, so renaming back after `--keep-old-name` is exact.
+  `--keep-old-name` adds OLD as an other name under the usual alias rules (a
+  refusal there refuses the rename).
+- **`rts graph restore [--dry-run] NAME [--version N]`** brings back a
+  removed map, or an earlier version of one that exists (whose current
+  version is saved first, so the restore undoes). N is a `feature_history`
+  id; the dry run lists the choices. A removed map's name must be free. An
+  other name another map has taken since, or a category that is gone, is
+  left out and printed as a warning rather than blocking the undo.
+- **Snapshots hold everything restore needs:** the map, its other names
+  (`[]` when it has none), its filing by category path with the import's
+  reason and also-listings, and the paths of its code names. `Record` writes
+  the same snapshot on every re-save. Older rows lack filing and refs;
+  restoring one keeps the map's current filing (or leaves a removed map Not
+  filed yet, with a warning).
+- **History lives.** A name's rows are read as lives, each ended by the row
+  its removal wrote (`removed_by`, kept under the name column
+  `\x1fremoved\x1f<name>`; see below). Rows after the last removal are the
+  current map's versions. This is what lets restore refuse a removed map
+  whose name another map has since taken, keeps a rename from carrying a
+  removed namesake's versions, and stops the 3-version trim from ever
+  deleting an earlier life (the trim now works within the current life).
+  `rts index` now saves each map it prunes as a removal too, so a pruned map
+  is restorable. Rows of a map that went before removals were marked are
+  closed off when the name is next taken.
+- **Dry runs** do the whole change in the transaction and roll it back, so
+  they report exactly what would happen.
+
+### Voices, nudges, live servers
+
+- **Voices of a removed map are kept** under its name, as with a pruned map:
+  they are colleagues' words, the graph cannot snapshot them, and a map
+  restored (or saved) under the name picks them up. `rm` says how many
+  remain. A rename moves them; voices.json is written while the graph
+  transaction is still open and written back if the commit fails, and an
+  unreadable voices.json refuses the rename with nothing changed.
+- **Nudges** are deleted with a removed map and carried by a rename; they
+  are session-scoped and not restored.
+- **Running `rts mcp` servers need no restart:** they open graph.db and
+  read voices.json on every call and cache only the symbol index, so a
+  change is seen on the next call (tested with one server's caches and
+  logger kept across the change). A session that already holds the old name
+  in its context finds no map by it unless `--keep-old-name` was used.
+- **Older builds and the trim.** Every session started before this build
+  was installed runs an `rts mcp` whose re-save trims a name's history with
+  `name = ? COLLATE NOCASE`, keeping the newest three rows. Under the plain
+  name a removal row would go after one re-save when `rm X` then `rename Y
+  X` carried Y's versions after it, or after three re-saves of a new map
+  under the removed name. Removal rows are therefore stored under a name
+  column that query cannot match (`\x1fremoved\x1f` + name), in the same
+  table so every version keeps one number sequence; older builds never read
+  history, so nothing breaks for them. The old trim can still drop a removed
+  map's earlier, non-removal versions, never the removal itself. And `rm`,
+  `rename` and `restore` refuse (a dry run warns) while `~/.rts/live` lists
+  a running `rts mcp` for this project that started before the rts binary's
+  modification time, naming each one's pid and Claude session to restart;
+  `--force` goes ahead.
+- **Two maps under one name.** After `rm X` and `rename Y X`, a bare
+  `restore X` is refused with both maps' versions listed; `--version` picks.
+  `rm` prints its undo with the exact `--version`.
+- **Voices left under a new name.** A rename into a name that holds a
+  removed map's voices is refused unless `--take-voices`, since merging the
+  piles cannot be undone; the dry run says so too, and takes no lock.
+
+### Limits
+
+- `rts graph rm|rename|restore` now shadow printing a map whose name starts
+  with those words.
+- Restored members are as they were saved; if their code is gone, the next
+  `rts index` prunes the map again (saving it again first).
+- Not run against a real project: tests use synthetic graph.db fixtures,
+  including rm then restore and rename then rename back round trips.

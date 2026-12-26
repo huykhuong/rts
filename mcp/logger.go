@@ -281,7 +281,13 @@ func (l *EventLogger) livePath() string {
 
 // LiveServers lists the registered servers whose process is still running,
 // and removes the registrations of those that are not.
-func LiveServers() []LiveServer {
+func LiveServers() []LiveServer { return liveServers(true) }
+
+// RunningServers lists the registered servers whose process is still
+// running, as LiveServers does, but removes nothing.
+func RunningServers() []LiveServer { return liveServers(false) }
+
+func liveServers(prune bool) []LiveServer {
 	dir := liveDir()
 	if dir == "" {
 		return nil
@@ -302,7 +308,9 @@ func LiveServers() []LiveServer {
 			continue
 		}
 		if !processAlive(s.PID) {
-			_ = os.Remove(path)
+			if prune {
+				_ = os.Remove(path)
+			}
 			continue
 		}
 		out = append(out, s)

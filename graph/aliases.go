@@ -281,6 +281,16 @@ func Aliases(q querier, name string) ([]string, error) {
 // db is nil in a project with no graph yet, which has no names to clash
 // with; idx may be nil, and then only the graph's own code names count.
 func CheckAliases(db *sql.DB, idx *index.IndexFile, name string, change *AliasChange) ([]string, error) {
+	if db == nil {
+		return checkAliases(nil, idx, name, change)
+	}
+	return checkAliases(db, idx, name, change)
+}
+
+// checkAliases is CheckAliases against a database or an open transaction, so
+// a change made earlier in the same transaction (a rename) is what the other
+// names are checked against. db is a nil interface when there is no graph.
+func checkAliases(db querier, idx *index.IndexFile, name string, change *AliasChange) ([]string, error) {
 	name = strings.TrimSpace(name)
 	var problems []string
 

@@ -258,3 +258,155 @@ func lock(projectRoot string) (func(), error) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// Kept returns how many voices are kept under a feature name, and how many
+// of them are open.
+func Kept(projectRoot, feature string) (total, open int, err error) {
+	store, err := Load(projectRoot)
+	if err != nil {
+		return 0, 0, err
+	}
+	if f := store.Find(feature); f != nil {
+		total, open = f.Counts()
+	}
+	return total, open, nil
+}
+
+// Move carries the voices kept under one feature name to another, for a map
+// that is renamed. MoveFeature writes the new voices.json and holds the
+// voices lock until Keep or Undo, so the caller can commit the rename in the
+// graph in between and put the file back if that fails.
+type Move struct {
+	Moved   int // voices carried to the new name
+	Already int // voices the new name had before, now kept with them
+
+	root    string
+	unlock  func()
+	before  []byte
+	existed bool
+	wrote   bool
+}
+
+// Occupied refuses a move to a name voices are already kept under, those
+// of a removed map of that name: merging the two piles cannot be undone,
+// since nothing records which voice came from which.
+type Occupied struct {
+	Name   string
+	Kept   int // voices already under Name
+	Moving int // voices the move would bring
+}
+
+func (o *Occupied) Error() string {
+	noun, verb := "voices", "are"
+	if o.Kept == 1 {
+		noun, verb = "voice", "is"
+	}
+	return fmt.Sprintf("%d %s %s kept under %q; moving %d more there would merge the two for good", o.Kept, noun, verb, o.Name, o.Moving)
+}
+
+// MoveFeature moves what is kept under old to name, the way record_voices'
+// renamed_from does. A name with no voices moves nothing and writes nothing.
+// If voices are already kept under name the move is refused with *Occupied
+// unless merge is set. A dry run works out the same answer and touches no
+// file, not even the lock.
+func MoveFeature(projectRoot, old, name string, dryRun, merge bool) (*Move, error) {
+	m := &Move{root: projectRoot, unlock: func() {}}
+	if !dryRun {
+		unlock, err := lock(projectRoot)
+		if err != nil {
+			return nil, err
+		}
+		m.unlock = unlock
+	}
+	fail := func(err error) (*Move, error) {
+		m.unlock()
+		return nil, err
+	}
+
+	var err error
+	m.before, err = os.ReadFile(Path(projectRoot))
+	switch {
+	case err == nil:
+		m.existed = true
+	case !os.IsNotExist(err):
+		return fail(err)
+	}
+	store, err := Load(projectRoot)
+	if err != nil {
+		return fail(err)
+	}
+
+	from := store.Find(old)
+	if from != nil {
+		m.Moved = len(from.Voices)
+	}
+	if sameName(old, name) {
+		if from == nil || from.Name == name {
+			return m, nil
+		}
+		from.Name = name // a change of letter case only
+	} else {
+		if to := store.Find(name); to != nil {
+			m.Already = len(to.Voices)
+			if !merge {
+				return fail(&Occupied{Name: to.Name, Kept: m.Already, Moving: m.Moved})
+			}
+		}
+		if from == nil {
+			return m, nil
+		}
+		var refusal Refusal
+		store.rename(old, name, &refusal)
+		if len(refusal.Problems) > 0 {
+			return fail(&refusal)
+		}
+	}
+	if dryRun {
+		return m, nil
+	}
+	if err := write(projectRoot, store); err != nil {
+		return fail(err)
+	}
+	m.wrote = true
+	return m, nil
+}
+
+// Keep releases the lock, leaving the moved voices in place.
+func (m *Move) Keep() { m.unlock() }
+
+// Undo puts voices.json back as it was before the move and releases the
+// lock.
+func (m *Move) Undo() error {
+	defer m.unlock()
+	if !m.wrote {
+		return nil
+	}
+	if !m.existed {
+		return os.Remove(Path(m.root))
+	}
+	return writeRaw(m.root, m.before)
+}
+
+// writeRaw puts bytes back as voices.json through a temp file and a rename,
+// as write does.
+func writeRaw(projectRoot string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Join(projectRoot, ".rts"), "voices-*.json")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, Path(projectRoot)); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
