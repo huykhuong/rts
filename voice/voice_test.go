@@ -222,8 +222,8 @@ func TestRecordingTheSameVoiceAgainDoesNotDuplicateIt(t *testing.T) {
 		t.Fatalf("kept %d voices, want 2: %+v", len(got), got)
 	}
 	for _, c := range res.Changes {
-		if c.Kind == Added {
-			t.Errorf("%s was reported as new", c.Voice.ID)
+		if c.Kind != Unchanged {
+			t.Errorf("%s was reported as %s", c.Voice.ID, c.Kind)
 		}
 	}
 }

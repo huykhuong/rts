@@ -294,6 +294,11 @@ func (s *Store) apply(f *Feature, call Call, now time.Time, refusal *Refusal) []
 		old := v
 
 		problems := e.problems(now)
+		if e.ID == "" && target[i] >= 0 {
+			// Matched by who, link and words, so those are the same but for
+			// spelling. The ones already kept stay.
+			e.Who, e.Link, e.Paraphrase = "", "", ""
+		}
 		if len(problems) == 0 && target[i] != nobody {
 			if p := e.applyTo(&v); p != "" {
 				problems = append(problems, p)
