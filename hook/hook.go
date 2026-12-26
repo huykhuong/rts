@@ -46,6 +46,10 @@ type PreToolUseInput struct {
 
 	// Prompt is set on UserPromptSubmit: the message being sent.
 	Prompt string `json:"prompt"`
+
+	// AgentID is set when the call was made by a subagent; Claude Code puts
+	// the parent session's id in SessionID for those too.
+	AgentID string `json:"agent_id"`
 }
 
 // readToolInput is the shape of tool_input when tool_name == "Read".
@@ -89,6 +93,10 @@ func Run(r io.Reader, w io.Writer) error {
 	}
 
 	if input.HookEventName == "PostToolUse" {
+		if editTools[input.ToolName] {
+			RecordEdit(input, time.Now())
+			return nil
+		}
 		context := NudgeContext(input, time.Now())
 		if context == "" {
 			return nil

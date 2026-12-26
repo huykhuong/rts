@@ -1280,3 +1280,181 @@ tiers and the nearest names, plus 30 to 110 ms the first time a gem is parsed.
   events into the real ~/.rts/events.jsonl: some 1,800 events sit there under
   temporary-directory roots, this work's own test runs included. They do not
   skew per-project numbers, but they inflate the log.
+
+## Does a mapped area orient faster? Logging edits, and keeping tests out of the log
+
+The question: do sessions that get a map from `touchpoints` reach their first
+edit sooner? A previous analysis could not answer it. `~/.rts/events.jsonl`
+recorded RTS calls and no edits, and the transcripts that do hold the edits
+are deleted with the worker. The RTS server numbers its sessions itself
+(`session-20261224-...`), so even with edits in hand they could not be matched
+to a Claude Code session. Both are fixed below, from the day the new binary
+and hook matcher are installed; nothing earlier can be recovered.
+
+### What is logged now
+
+**An `edit` event for every Edit, Write, MultiEdit and NotebookEdit call**,
+written by the PostToolUse hook that already runs `rts hook`:
+
+```
+{"time":"2026-12-24T14:58:21Z","session":"claude-e2e","root":"/path/to/project","tool":"edit","path":"app/x.rb","response_chars":0,"first_edit":true,"rts_session":"session-20261224-145821-b0e6","join":"pid"}
+{"time":"2026-12-24T14:58:21Z","session":"claude-e2e","root":"/path/to/project","tool":"edit","path":"app/y.rb","response_chars":0,"rts_session":"session-20261224-145821-b0e6","join":"pid"}
+```
+
+`session` is the Claude Code session id from the hook input (a UUID in real
+use), not an RTS one. `path` is relative to the checkout, so a worktree's
+edits read like the main checkout's; `root` is the same resolved project root
+the MCP events carry. `first_edit` is present (and true) on a session's first
+edit in a project, absent otherwise. `agent` carries the hook input's
+`agent_id` when Claude Code sends one for a subagent's call. Edits outside
+the checkout, under `tmp/`, `.claude/`, `.rts/`, `.git/` or `node_modules/`
+(which covers scratchpads, as those live outside the project), and edits to
+protected files such as `.env` are not logged.
+
+The hook reads no index and no map. Its cost is a few stats, one small
+marker file per session and project (`~/.rts/edits/<session>-<root hash>`,
+created with O_EXCL so two simultaneous edits cannot both be first, and
+pruned after 14 days), and a read of `~/.rts/live`. Ten edits in a row ran at
+about 24 ms each, process start included.
+
+**The touchpoints event has a new field, `answer`**: `hit` (a map was
+opened), `suggest` ("No feature is named ... Mapped features that match it"),
+`miss` ("Nothing mapped matches"), `class` (a class or file name, answered
+with the maps it belongs to and its connections: not one of the three above,
+and not in the question) and `unmapped` (the project has no maps). Existing
+fields are untouched. Events from before this change have no `answer`.
+
+### How an edit is tied to RTS calls
+
+Claude Code starts one stdio server process per session, and passes it
+nothing that names the session that I could find: the config's `env` block is
+fixed text, and the server runs with `env: {}` (see the `RTS_DISABLE` note
+above), so the shell's `CLAUDE_CODE_SESSION_ID` does not reach it. Claude
+Code's debug log of the connection shows no session id being sent, though it
+does not show the wire. So the join goes by process:
+
+1. At start the server writes `~/.rts/live/<pid>.json` with its own pid, its
+   **parent's** pid (Claude Code: the debug log shows Claude sending SIGINT to
+   the server process, so it is a direct child), its RTS session id and root. It
+   removes the file on a clean exit. A file left by a killed process is
+   removed by the next reader after a `kill -0` shows the pid is gone.
+2. On an edit, the hook walks up its own process tree (its parent first, then
+   `ps -o ppid=` a hop at a time, at most eight hops) and takes the first
+   ancestor that is some live server's parent. That is the Claude Code process
+   that started both. The edit event gets that server's session as
+   `rts_session` and `join: "pid"`.
+3. If the server was handed the Claude session id (`CLAUDE_CODE_SESSION_ID` in
+   its environment, which the Bash tool sees but a server probably does not),
+   that match comes first, as `join: "env"`. This is kept for the day it works;
+   I could not inspect a running server's environment to check.
+4. The result is kept in the session's marker and reused while that server
+   still runs. A session whose server was not up yet at its first edit is
+   joined at a later one; the recipe reads the first `rts_session` any edit
+   of the session carries. A resumed session gets a new server, and its later
+   edits join to that one; the recipe still follows only the first server.
+
+**Subagents** share the parent's server process, and their hooks carry the
+parent's session id, so their edits join to the same RTS session as the
+parent's. The first edit is the session's first, whoever made it: a subagent
+that edits before the main agent does makes `first_edit` true on its edit.
+Where Claude Code supplies `agent_id` the event has `agent`, so a recipe can
+restrict itself to main-thread edits. A Claude Code started inside another's
+Bash tool has the outer one among its hook's ancestors too, but its own server
+is nearer, so it joins to its own.
+
+There is no join by project and time window: with two sessions open in one
+project it would give one the other's calls, and the sessions with no server
+(RTS off) are the control group that would be spoiled. An edit that cannot be
+joined has no `rts_session` and the recipe counts it as `unjoined`.
+
+### The recipe
+
+Per Claude session, from the first `touchpoints` call to the first edit,
+grouped by the answer class of that first touchpoints call. Scratch-directory
+events (below) are skipped. A session whose server never called touchpoints
+before its first edit is `no touchpoints`, the comparison group;
+`seconds_from_first_rts_call` is its yardstick against the others (the
+server only logs when it is called, so it starts at the first RTS call, not
+at session start). Times are whole seconds.
+
+Save as `orient.jq` and run `jq -s -f orient.jq ~/.rts/events.jsonl`; the
+per-session rows are `.sessions`, the summary `.by_class`.
+
+```jq
+def scratch: (.root // "") | test("^(/private)?/(var/folders|tmp)(/|$)");
+def ts: (.time // "1970-01-01T00:00:00Z") | fromdateiso8601;
+def median: sort | if length == 0 then null else .[(length - 1) / 2 | floor] end;
+
+[ .[] | select(scratch | not) ] as $log
+| ($log | map(select(.tool != "edit" and (.session // "") != "")) | group_by(.session) | map({key: .[0].session, value: sort_by(ts)}) | from_entries) as $rts
+| [ $log[] | select(.tool == "edit") ] | group_by(.session)
+| map(
+    . as $edits
+    | ($edits | map(select(.first_edit == true)) | first) as $first
+    | select($first != null)
+    | ($edits | map(select((.rts_session // "") != "") | .rts_session) | first) as $rs
+    | ($first | ts) as $t_edit
+    | ($rts[$rs // ""] // []) as $calls
+    | ($calls | map(select(.tool == "touchpoints" and ts <= $t_edit)) | first) as $tp
+    | { claude_session: $first.session,
+        root: $first.root,
+        join: ($edits | map(.join // empty) | first),
+        class: (if $rs == null then "unjoined"
+                elif $tp == null then "no touchpoints"
+                else ($tp.answer // "unclassified") end),
+        seconds_to_first_edit: (if $tp then $t_edit - ($tp | ts) else null end),
+        rts_calls_to_first_edit: (if $tp then ($calls | map(select(ts >= ($tp | ts) and ts <= $t_edit)) | length) else null end),
+        seconds_from_first_rts_call: (if ($calls | length) > 0 and ($calls[0] | ts) <= $t_edit then $t_edit - ($calls[0] | ts) else null end) }
+  ) as $sessions
+| { sessions: $sessions,
+    by_class: ($sessions | group_by(.class) | map({
+        class: .[0].class, sessions: length,
+        median_seconds: (map(.seconds_to_first_edit | numbers) | median),
+        median_rts_calls: (map(.rts_calls_to_first_edit | numbers) | median),
+        median_seconds_from_first_rts_call: (map(.seconds_from_first_rts_call | numbers) | median) })) }
+```
+
+On a hand-made sample (hit, miss, suggest, no touchpoints, unjoined, and a
+scratch event) it returns one row per class, for example `hit`: 1 session,
+60 s, 2 RTS calls; `suggest`: 120 s, 2 calls. On the real log it returns
+`{"sessions":[],"by_class":[]}`, as no edit event exists there yet. The
+sample is what checks the arithmetic; it is not data.
+
+### Tests no longer write into the real log
+
+Every package whose tests log (mcp, hook) now runs under `logsafe.Main`
+(`internal/logsafe`): HOME is a throwaway directory for the whole run, and
+the run fails if the real `~/.rts/events.jsonl` gained an event whose root is
+a temporary directory while it ran. It looks for scratch roots, not growth,
+because real sessions append to the same file during a run. A test in each
+package (`TestTestsDoNotTouchRealEventLog`) calls the logging code with no
+HOME of its own and fails if the log path resolves to the real one or
+scratch events appeared there. The log path is `mcp.LogPath()`, so every
+writer and reader goes through one place.
+
+The real log was not touched. It holds 1,883 events rooted under
+`/var/folders`. The readers that matter now ignore them: `get_stats` skips any
+event whose root is under `/var/folders`, `/private/var/folders`, `/tmp`,
+`/private/tmp` or the OS temp directory, and so does the recipe above.
+`index.rankHot` already matches on the exact project root, so a scratch event
+cannot rank a real project's files (it was left as it is: tests in `index/`
+build projects in temp directories and read a log from them). `rts doctor`
+still counts every line in the file.
+
+### Limits and what is not verified
+
+- The join was run end to end with the built binary: an `rts mcp` and an `rts
+  hook` started from one shell, the hook once directly and once through a `sh -c`
+  wrapper (which uses the `ps` walk). It was not run under Claude Code itself.
+  It relies on Claude Code being the server's parent and an ancestor of every hook.
+- Whether the hook input carries `agent_id` for subagents, and whether a
+  resumed session keeps its session id, are assumed from Claude Code's
+  behaviour, not seen.
+- Edits made by other means (`sed -i`, a Python script, `rails generate`) are not
+  seen: the hook only watches the four tools. A session that edits only that way
+  has no first edit here.
+- The hook has to be wired for edits: add `|Edit|Write|MultiEdit|NotebookEdit` to
+  the PostToolUse matcher that runs `rts hook` in the project's
+  `.claude/settings.local.json`, and `make install` the new binary. Neither was
+  done here.
+- A session with `RTS_LOG=0` or `RTS_DISABLE=1` logs nothing.

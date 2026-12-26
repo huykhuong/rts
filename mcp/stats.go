@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"encoding/json"
 	"os"
-	"path/filepath"
 )
 
 // SessionStats is the aggregated summary of a single MCP session
@@ -30,12 +29,11 @@ func ComputeStats(sessionID string) (*SessionStats, error) {
 		ByTool: 	 make(map[string]ToolStats),
 	}
 
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, err
+	if LogPath() == "" {
+		return nil, os.ErrNotExist
 	}
 
-	logPath := filepath.Join(home, ".rts", "events.jsonl")
+	logPath := LogPath()
 	f, err := os.Open(logPath)
 	if os.IsNotExist(err) {
 		return stats, nil
@@ -56,8 +54,9 @@ func ComputeStats(sessionID string) (*SessionStats, error) {
 			continue
 		}
 
-		// Filter to just the current session.
-		if ev.Session != sessionID {
+		// Filter to just the current session, leaving out what ran in a
+		// scratch directory (a test's, a throwaway checkout's).
+		if ev.Session != sessionID || IsTempRoot(ev.Root) {
 			continue
 		}
 
