@@ -58,7 +58,8 @@ type Event struct {
 	ElapsedMs        int      `json:"elapsed_ms,omitempty"`
 
 	// touchpoints only: what kind of answer this was. "hit" is a map that
-	// was opened; "category" is a category's list of maps; "suggest" is "No
+	// was opened, by its name or by an other name (AliasOf then says which
+	// map); "category" is a category's list of maps; "suggest" is "No
 	// feature is named ... Mapped features that match it"; "miss" is
 	// "Nothing mapped matches"; "class" is a class name answered with the
 	// maps it belongs to and its connections; "unmapped" is a project with
@@ -71,6 +72,15 @@ type Event struct {
 	// same session had listed, that category.
 	Category         string `json:"category,omitempty"`
 	FollowedCategory string `json:"followed_category,omitempty"`
+
+	// touchpoints only: the map a "hit" opened when the query was one of its
+	// other names rather than its name; and, for a "suggest", whether even
+	// its best hit lacked some of the query's words (a partial match).
+	AliasOf string `json:"alias_of,omitempty"`
+	Partial bool   `json:"partial,omitempty"`
+
+	// record_feature only: the other names the call added to the map.
+	AliasesAdded []string `json:"aliases_added,omitempty"`
 
 	// edit only (see hook.RecordEdit): Session is then the Claude Code
 	// session id, Path the project-relative file, FirstEdit whether this is

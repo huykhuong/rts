@@ -334,6 +334,8 @@ func renderCategories(buf *strings.Builder, tree *graph.Tree, noteChars int, lis
 			name := m.Name
 			if m.Also {
 				name += " (also listed here)"
+			} else if len(m.Aliases) > 0 {
+				name += " (also called " + strings.Join(m.Aliases, "; ") + ")"
 			}
 			fmt.Fprintf(buf, "%s%s\n", indent, name)
 		}

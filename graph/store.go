@@ -152,6 +152,10 @@ func open(path string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("%s: adding the category tables: %w", path, err)
 	}
+	if err := ensureAliasTable(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("%s: adding the other-names table: %w", path, err)
+	}
 	return db, nil
 }
 

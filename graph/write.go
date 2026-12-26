@@ -57,6 +57,12 @@ type Feature struct {
 	// its categories as they are. See CheckFiling.
 	Filing *Filing `json:"-"`
 
+	// Aliases are the map's other names, as read back; AliasChange is what
+	// record_feature was asked to add and remove, nil for no change. See
+	// CheckAliases.
+	Aliases     []string     `json:"aliases,omitempty"`
+	AliasChange *AliasChange `json:"-"`
+
 	// refPaths is the file each resolved ref was found in, members and edge
 	// ends alike. Record keeps it in the refs table, which is how Prune can
 	// tell branch-only code that still exists from code that is gone.
@@ -540,6 +546,9 @@ func Record(db *sql.DB, f Feature) (replaced bool, err error) {
 		if err := applyFiling(tx, id, *f.Filing); err != nil {
 			return false, err
 		}
+	}
+	if err := applyAliases(tx, id, f.Session, f.AliasChange); err != nil {
+		return false, err
 	}
 
 	return replaced, tx.Commit()

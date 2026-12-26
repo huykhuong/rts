@@ -282,7 +282,7 @@ func TestTouchpoints_SearchesWhenNothingIsNamed(t *testing.T) {
 	}
 }
 
-func TestSearch_RanksAndRequiresEveryWord(t *testing.T) {
+func TestSearch_RanksMapsWithEveryWordFirst(t *testing.T) {
 	root, idx := project(t)
 	db := open_(t, root)
 	saved(t, db, root, idx, boardTemplates()) // note: "Templates are copied, not linked…"
@@ -314,7 +314,7 @@ func TestSearch_RanksAndRequiresEveryWord(t *testing.T) {
 		t.Errorf("a member's name should find its feature: %v", got)
 	}
 	if got := names("templates linked"); len(got) != 1 {
-		t.Errorf("every word must match: %v", got)
+		t.Errorf("a map holding only the word both maps share is not a partial hit: %v", got)
 	}
 	if got := names("pied"); len(got) != 0 {
 		t.Errorf("a word inside another (\"copied\") is not a match: %v", got)

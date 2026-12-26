@@ -68,7 +68,8 @@ func load(q querier, id int64) (Feature, error) {
 	}
 	_ = rows.Close()
 
-	return f, nil
+	f.Aliases, err = aliasesOf(q, id)
+	return f, err
 }
 
 // Names lists every feature's name, most recently updated first.
@@ -180,10 +181,12 @@ func changedMembers(projectRoot, checkout string, members []Member) map[string]b
 
 // Touchpoints answers a feature name or a class name with readable text.
 //
-// A feature name returns that feature's map, then the few maps that share
-// the most telling code with it. A class or path returns every feature it
-// belongs to, then what it connects to within depth steps across all maps —
-// the "what else touches this" answer no single map holds.
+// A feature name, or one of a map's other names, returns that feature's
+// map, then the few maps that share the most telling code with it. A
+// category name lists its maps (see Tree.answer). A class or path returns
+// every feature it belongs to, then what it connects to within depth steps
+// across all maps — the "what else touches this" answer no single map holds.
+// Anything else is searched for by its words.
 func Touchpoints(db *sql.DB, projectRoot, checkout string, idx *index.IndexFile, query string, depth int) (string, error) {
 	text, _, err := TouchpointsShowing(db, projectRoot, checkout, idx, query, depth)
 	return text, err
@@ -206,6 +209,17 @@ type Shown struct {
 	// ("Category / Subcategory"), and CategoryMaps the maps it named.
 	Category     string
 	CategoryMaps []string
+
+	// Alias is the other name the query matched when it opened a map by
+	// one rather than by its name.
+	Alias string
+
+	// Partial is set when a search answered and even its best hit lacks
+	// some of the query's words, and Weak when a search found nothing or
+	// only weak hits (see weakHits): the answers a session may still be
+	// looking past, which record_feature offers back as other names.
+	Partial bool
+	Weak    bool
 }
 
 // TouchpointsShowing is Touchpoints that also returns what the answer
@@ -227,8 +241,14 @@ func TouchpointsShowing(db *sql.DB, projectRoot, checkout string, idx *index.Ind
 		return "", Shown{}, err
 	}
 
+	// A map's own name comes first, then its other names: an older rts may
+	// have saved a map under another map's other name, and its name wins.
 	var id int64
+	var alias string
 	err = db.QueryRow("SELECT id FROM features WHERE name = ?", query).Scan(&id)
+	if err == sql.ErrNoRows {
+		id, alias, err = aliasFeature(db, query)
+	}
 	if err == nil {
 		f, err := load(db, id)
 		if err != nil {
@@ -244,7 +264,7 @@ func TouchpointsShowing(db *sql.DB, projectRoot, checkout string, idx *index.Ind
 			insertFiling(&buf, tree, f.Name)
 		}
 		renderRelated(&buf, related)
-		shown := Shown{Map: f.Name}
+		shown := Shown{Map: f.Name, Alias: alias}
 		for _, r := range related {
 			shown.Related = append(shown.Related, r.Name)
 		}
@@ -253,6 +273,9 @@ func TouchpointsShowing(db *sql.DB, projectRoot, checkout string, idx *index.Ind
 		if links, err := codeLinksFor(db, projectRoot, checkout, idx, f); err == nil {
 			shown.CodeLinks = renderCodeLinks(&buf, links, shown.Related)
 			shown.CodeScanned = links.Scanned
+		}
+		if alias != "" {
+			return fmt.Sprintf("Matched other name %q of the map %q.\n\n", alias, f.Name) + buf.String(), shown, nil
 		}
 		return buf.String(), shown, nil
 	}
@@ -285,8 +308,7 @@ func TouchpointsShowing(db *sql.DB, projectRoot, checkout string, idx *index.Ind
 	}
 
 	if len(features) == 0 && len(neighbours) == 0 {
-		text, err := searchText(db, query, tree)
-		return text, Shown{}, err
+		return searchText(db, query, tree)
 	}
 
 	var buf strings.Builder
@@ -371,27 +393,46 @@ func neighbourhood(db *sql.DB, ref string, depth int) ([]string, error) {
 const maxSearchHits = 8
 
 // searchText answers a query that names no feature and no mapped class:
-// the features it is about, by search, or what to do when none are. In a
-// project with categories, an answer that found nothing, or only maps whose
-// files or notes hold the words, ends with the category names, so the
-// session can browse by meaning instead of guessing more words.
-func searchText(db *sql.DB, query string, tree *Tree) (string, error) {
+// the features it is about, by search, or what to do when none are. Maps
+// that hold every word are listed first, then partial matches, each saying
+// which words it lacks. In a project with categories, an answer that found
+// nothing, only partial matches, or only maps whose files or notes hold the
+// words (see weakHits), ends with the category names, so the session can
+// browse by meaning instead of guessing more words.
+func searchText(db *sql.DB, query string, tree *Tree) (string, Shown, error) {
 	hits, err := Search(db, query, maxSearchHits)
 	if err != nil {
-		return "", err
+		return "", Shown{}, err
 	}
 
 	var total int
 	if err := db.QueryRow("SELECT count(*) FROM features").Scan(&total); err != nil {
-		return "", err
+		return "", Shown{}, err
 	}
+	shown := Shown{Weak: weakHits(hits), Partial: len(hits) > 0 && hits[0].Partial()}
 
 	var buf strings.Builder
 	switch {
 	case len(hits) > 0:
-		fmt.Fprintf(&buf, "No feature is named %q. Mapped features that match it:\n\n", query)
-		for _, h := range hits {
-			fmt.Fprintf(&buf, "  %s (%d files) — %s\n", h.Name, h.Members, oneLine(h.Summary, 160))
+		full := 0
+		for full < len(hits) && !hits[full].Partial() {
+			full++
+		}
+		if full > 0 {
+			fmt.Fprintf(&buf, "No feature is named %q. Mapped features that match it:\n\n", query)
+			for _, h := range hits[:full] {
+				fmt.Fprintf(&buf, "  %s (%d files) — %s\n", h.Name, h.Members, oneLine(h.Summary, 160))
+			}
+		}
+		if partial := hits[full:]; len(partial) > 0 {
+			if full > 0 {
+				buf.WriteString("\nPartial matches, without some of the words:\n\n")
+			} else {
+				fmt.Fprintf(&buf, "No feature is named %q, and no map holds all of its words. Partial matches:\n\n", query)
+			}
+			for _, h := range partial {
+				fmt.Fprintf(&buf, "  %s (%d files; partial, no %s) — %s\n", h.Name, h.Members, quoteAll(h.Missing), oneLine(h.Summary, 160))
+			}
 		}
 		buf.WriteString("\nCall touchpoints with the name of the one your task is about.\n")
 	case total > 0:
@@ -401,19 +442,33 @@ func searchText(db *sql.DB, query string, tree *Tree) (string, error) {
 		buf.WriteString("No features are mapped in this project yet.\n")
 		buf.WriteString("Explore it as usual, then save what you found with record_feature.\n")
 	}
-	if tree != nil && total > 0 && weakHits(hits, len(searchWords(query))) {
+	if tree != nil && total > 0 && shown.Weak {
 		renderCategoryNames(&buf, tree)
 	}
-	return buf.String(), nil
+	return buf.String(), shown, nil
 }
 
-// weakHits reports whether a search found nothing, or whether its best hit
-// scores under 3 a word, the weight of a word found in a summary: its words
-// were found mostly in member names and paths (2) or notes (1) rather than
-// its name (5) or summary (3). A name match can make up for a word found
-// only in files, so this is an average, not a rule about every word.
-func weakHits(hits []SearchHit, words int) bool {
-	return len(hits) == 0 || hits[0].score < 3*words
+// weakHits reports whether a search found nothing, whether even its best
+// hit lacks some of the words, or whether that hit scores under 3 a word,
+// the weight of a word found in a summary: its words were found mostly in
+// member names and paths (2) or notes (1) rather than its name or other
+// names (5) or summary (3). Words count by their search weight, so a rare
+// word found only in files is not made up for by a common one in the name;
+// still an average, not a rule about every word.
+func weakHits(hits []SearchHit) bool {
+	return len(hits) == 0 || hits[0].Partial() || hits[0].score < 3*hits[0].weight
+}
+
+// quoteAll lists words as "a", "b" or "c".
+func quoteAll(words []string) string {
+	q := make([]string, len(words))
+	for i, w := range words {
+		q[i] = fmt.Sprintf("%q", w)
+	}
+	if len(q) == 1 {
+		return q[0]
+	}
+	return strings.Join(q[:len(q)-1], ", ") + " or " + q[len(q)-1]
 }
 
 // oneLine collapses whitespace and cuts s to max bytes on a rune boundary.
@@ -436,6 +491,9 @@ func renderFeature(buf *strings.Builder, projectRoot, checkout string, f Feature
 	changed := changedMembers(projectRoot, checkout, f.Members)
 
 	fmt.Fprintf(buf, "Feature: %s\n", f.Name)
+	if len(f.Aliases) > 0 {
+		fmt.Fprintf(buf, "Other names: %s\n", strings.Join(f.Aliases, "; "))
+	}
 	fmt.Fprintf(buf, "%s\n", f.Summary)
 	// Say what the structure rests on, separately from the notes. The first
 	// with/without-map comparison read the map, called it "useful, but its
