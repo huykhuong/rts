@@ -104,3 +104,60 @@ func renderList(buf *strings.Builder, title string, voices []Voice, limit int) {
 		fmt.Fprintf(buf, "  (%d more, older; `rts voices list` shows them all)\n", more)
 	}
 }
+
+// Answer is a feature's voices, or what to do when the name has none. It
+// also returns how many voices the feature has. mapsKnown is false when the
+// project's maps could not be read, and then nothing is said about them.
+func (s *Store) Answer(feature string, maps []string, mapsKnown bool, closedLimit int) (string, int) {
+	hasMap := !mapsKnown
+	f := s.Find(feature)
+	for _, m := range maps {
+		if sameName(m, feature) {
+			hasMap = true
+			if f == nil {
+				f = &Feature{Name: m}
+			}
+		}
+	}
+
+	if f == nil {
+		var buf strings.Builder
+		fmt.Fprintf(&buf, "No voices are kept under %q, and no feature map has that name.\n", clip(feature))
+		if near := nearNames(feature, append(s.names(), maps...)); len(near) > 0 {
+			fmt.Fprintf(&buf, "Did you mean %s?\n", quoted(near))
+		} else {
+			buf.WriteString("Call touchpoints with a word or two to find what the feature is called.\n")
+		}
+		return buf.String(), 0
+	}
+
+	text := Render(f, hasMap, closedLimit)
+	if len(f.Voices) == 0 && mapsKnown {
+		text += s.unmapped(maps, f.Name)
+	}
+	return text, len(f.Voices)
+}
+
+// unmapped names the features that have voices and no map, for a feature
+// that has a map and no voices: they may be the same one, renamed.
+func (s *Store) unmapped(maps []string, except string) string {
+	mapped := func(name string) bool {
+		for _, m := range maps {
+			if sameName(m, name) {
+				return true
+			}
+		}
+		return sameName(name, except)
+	}
+	var left []string
+	for i := range s.Features {
+		if f := &s.Features[i]; len(f.Voices) > 0 && !mapped(f.Name) {
+			left = append(left, fmt.Sprintf("%q (%s)", oneLine(f.Name), Count(f.Counts())))
+		}
+	}
+	if len(left) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\nThese have voices and no feature map: %s. If one is this feature under an earlier name, "+
+		"bring its voices over with record_voices and renamed_from.\n", strings.Join(left, ", "))
+}
