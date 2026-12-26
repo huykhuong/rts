@@ -310,7 +310,7 @@ func TestCollect_CoversEveryCheck(t *testing.T) {
 	got := collect("unknown", t.TempDir(), t.TempDir(), fixedNow)
 
 	want := []string{"build", "kill switch", "ripgrep", "symbol index", "project map",
-		"findings", "event log", "~/.rts dir"}
+		"findings", "voices", "event log", "~/.rts dir"}
 	if len(got) != len(want) {
 		t.Fatalf("collect returned %d checks, want %d", len(got), len(want))
 	}
@@ -343,5 +343,34 @@ func TestRun_DegradesGracefullyOnEmptyEnvironment(t *testing.T) {
 	}
 	if !strings.Contains(out, "passed,") {
 		t.Errorf("Run should emit a tally, got: %s", out)
+	}
+}
+
+// --- checkVoices ---
+
+func TestCheckVoices(t *testing.T) {
+	root := t.TempDir()
+	if got := checkVoices(root); got.status != statusPass || !strings.Contains(got.detail, "none kept") {
+		t.Errorf("no voices: %+v", got)
+	}
+
+	if err := os.MkdirAll(filepath.Join(root, ".rts"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for content, want := range map[string]status{
+		`{"version":1,"features":[{"name":"x","voices":[{"id":"v1","status":"open"},{"id":"v2","status":"left"}]}]}`: statusPass,
+		`{"version":1,"features":[`:    statusFail,
+		`{"version":99,"features":[]}`: statusFail,
+	} {
+		if err := os.WriteFile(filepath.Join(root, ".rts", "voices.json"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got := checkVoices(root)
+		if got.status != want || !strings.Contains(got.detail, "voices.json") {
+			t.Errorf("%s: %+v, want %s", content, got, want)
+		}
+		if want == statusPass && !strings.Contains(got.detail, "2 voices, 1 open") {
+			t.Errorf("detail = %q", got.detail)
+		}
 	}
 }

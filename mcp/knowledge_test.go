@@ -221,7 +221,7 @@ func TestKnowledgeToolsAreAdvertised(t *testing.T) {
 	// A handler nothing lists is a handler nothing calls.
 	out := captureStdout(t, func() { handleToolsList(json.RawMessage("1")) })
 
-	for _, name := range []string{"project_map", "record_insight", "touchpoints", "record_feature"} {
+	for _, name := range []string{"project_map", "record_insight", "touchpoints", "record_feature", "voices", "record_voices"} {
 		if !strings.Contains(out, `"`+name+`"`) {
 			t.Errorf("tools/list does not advertise %q", name)
 		}
@@ -261,7 +261,7 @@ func TestKnowledgeToolsRespectTheKillSwitch(t *testing.T) {
 	root := knowledgeProject(t)
 	t.Setenv("RTS_DISABLE", "1")
 
-	for _, name := range []string{"project_map", "record_insight", "touchpoints", "record_feature"} {
+	for _, name := range []string{"project_map", "record_insight", "touchpoints", "record_feature", "voices", "record_voices"} {
 		t.Run(name, func(t *testing.T) {
 			out := captureStdout(t, func() {
 				handleToolsCall(
@@ -520,7 +520,7 @@ func TestReadToolsAreMarkedReadOnly(t *testing.T) {
 	}
 
 	for _, tool := range decoded.Result.Tools {
-		writes := tool.Name == "record_insight" || tool.Name == "record_feature"
+		writes := tool.Name == "record_insight" || tool.Name == "record_feature" || tool.Name == "record_voices"
 		readOnly := tool.Annotations != nil && tool.Annotations.ReadOnlyHint
 		if readOnly == writes {
 			t.Errorf("%s: readOnlyHint = %v, want %v", tool.Name, readOnly, !writes)

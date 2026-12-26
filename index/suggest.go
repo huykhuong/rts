@@ -68,7 +68,7 @@ func Nearest(idx *IndexFile, query string, limit int) []Symbol {
 		case len(got) >= 4 && len(got)*5 >= len(want)*3 && (strings.HasPrefix(want, got) || strings.HasSuffix(want, got)):
 			score = 1
 		case abs(len(got)-len(want)) <= maxDist:
-			if dist = editDistance(got, want, maxDist); dist <= maxDist {
+			if dist = EditDistance(got, want, maxDist); dist <= maxDist {
 				score = 2
 			}
 		case len(want) >= 5 && strings.Contains(got, want):
@@ -204,9 +204,9 @@ var normalized struct {
 	names []string
 }
 
-// editDistance is the Levenshtein distance between a and b, or max+1 as soon
+// EditDistance is the Levenshtein distance between a and b, or max+1 as soon
 // as it is certain to exceed max.
-func editDistance(a, b string, max int) int {
+func EditDistance(a, b string, max int) int {
 	prev := make([]int, len(b)+1)
 	cur := make([]int, len(b)+1)
 	for j := range prev {

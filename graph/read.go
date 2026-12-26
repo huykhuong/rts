@@ -71,6 +71,25 @@ func load(q querier, id int64) (Feature, error) {
 	return f, nil
 }
 
+// Names lists every feature's name, most recently updated first.
+func Names(db *sql.DB) ([]string, error) {
+	rows, err := db.Query("SELECT name FROM features ORDER BY updated_at DESC, name")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		names = append(names, n)
+	}
+	return names, rows.Err()
+}
+
 // Summary is one line of the "Mapped features" list.
 type Summary struct {
 	Name      string

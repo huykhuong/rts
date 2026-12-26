@@ -163,6 +163,9 @@ func handleTouchpoints(args map[string]json.RawMessage, id json.RawMessage, root
 		sendError(id, fmt.Sprintf("Could not read the graph: %v", err))
 		return
 	}
+	if shown.Map != "" {
+		text += voicesLine(root, shown.Map)
+	}
 
 	logger.Log(Event{
 		Tool:             "touchpoints",

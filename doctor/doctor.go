@@ -22,6 +22,7 @@ import (
 	"rts/index"
 	"rts/insight"
 	"rts/tool"
+	"rts/voice"
 )
 
 // staleIndexAfter is how old .rts/symbols.json may get before doctor
@@ -78,6 +79,7 @@ func collect(buildTime, projectRoot, home string, now time.Time) []check {
 		checkIndex(projectRoot, now),
 		checkMap(projectRoot, now),
 		checkInsights(projectRoot),
+		checkVoices(projectRoot),
 		checkLog(home),
 		checkRTSDir(home),
 	}
@@ -230,6 +232,29 @@ func checkInsights(projectRoot string) check {
 	}
 
 	return check{"findings", statusPass, detail}
+}
+
+// checkVoices reports what colleagues said, as kept by record_voices. Like
+// the findings it cannot be rebuilt, so a file that does not read is a FAIL.
+// It is also where such a file is found out: touchpoints stays quiet about
+// it, so that a voices failure never costs a session its map.
+func checkVoices(projectRoot string) check {
+	store, err := voice.Load(projectRoot)
+	if err != nil {
+		return check{"voices", statusFail, fmt.Sprintf("unreadable: %v", err)}
+	}
+
+	total, open := 0, 0
+	for i := range store.Features {
+		t, o := store.Features[i].Counts()
+		total, open = total+t, open+o
+	}
+	if total == 0 {
+		return check{"voices", statusPass,
+			"none kept yet — Claude writes them with record_voices"}
+	}
+	return check{"voices", statusPass,
+		fmt.Sprintf("%s — %s", voice.Path(projectRoot), voice.Count(total, open))}
 }
 
 // checkLog verifies ~/.rts/events.jsonl is appendable and counts the
