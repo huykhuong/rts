@@ -28,7 +28,7 @@ type Event struct {
 	Tool          string `json:"tool"`                  // "view_bionic_skeleton" etc.
 	Path          string `json:"path,omitempty"`        // file the tool acted on
 	Name          string `json:"name,omitempty"`        // for find_symbol
-	Matches       int    `json:"matches,omitempty"`     // for find_symbol
+	Matches       int    `json:"matches,omitempty"`     // for find_symbol; maps listed, for a touchpoints category answer
 	Source        string `json:"source,omitempty"`      // find_symbol answer drawn at least partly from the session's worktree index: "worktree" (see handleFindSymbol)
 	ResponseChars int    `json:"response_chars"`        // size of what we returned
 	NaiveChars    int    `json:"naive_chars,omitempty"` // size of the full-file alternative
@@ -58,11 +58,19 @@ type Event struct {
 	ElapsedMs        int      `json:"elapsed_ms,omitempty"`
 
 	// touchpoints only: what kind of answer this was. "hit" is a map that
-	// was opened; "suggest" is "No feature is named ... Mapped features that
-	// match it"; "miss" is "Nothing mapped matches"; "class" is a class name
-	// answered with the maps it belongs to and its connections; "unmapped"
-	// is a project with no maps at all.
+	// was opened; "category" is a category's list of maps; "suggest" is "No
+	// feature is named ... Mapped features that match it"; "miss" is
+	// "Nothing mapped matches"; "class" is a class name answered with the
+	// maps it belongs to and its connections; "unmapped" is a project with
+	// no maps at all.
 	Answer string `json:"answer,omitempty"`
+
+	// touchpoints only: the category a "category" answer listed, as
+	// "Category / Subcategory" (Matches is then how many maps it named);
+	// and, when this call opened a map an earlier category answer in the
+	// same session had listed, that category.
+	Category         string `json:"category,omitempty"`
+	FollowedCategory string `json:"followed_category,omitempty"`
 
 	// edit only (see hook.RecordEdit): Session is then the Claude Code
 	// session id, Path the project-relative file, FirstEdit whether this is
@@ -187,6 +195,8 @@ func touchpointsAnswer(text string, shown graph.Shown) string {
 	switch {
 	case shown.Map != "":
 		return "hit"
+	case shown.Category != "":
+		return "category"
 	case strings.HasPrefix(text, "No feature is named"):
 		return "suggest"
 	case strings.HasPrefix(text, "Nothing mapped matches"):

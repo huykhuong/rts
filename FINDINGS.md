@@ -1509,3 +1509,67 @@ still counts every line in the file.
   `.claude/settings.local.json`, and `make install` the new binary. Neither was
   done here.
 - A session with `RTS_LOG=0` or `RTS_DISABLE=1` logs nothing.
+
+## Maps filed by category
+
+`touchpoints` found a map by its words (`graph.Search`: each query word must
+begin a word in a map's name, summary, files or notes). A session rarely words
+a task the way the map's author worded the map, so the right map was often
+there and not found. In a blind test on 116 real queries against steroidd's
+maps, word search put the right map in its top three 48% of the time.
+Choosing by meaning from a category tree, then from that category's short
+list of maps, put it there 76% of the time.
+
+### What was built
+
+- **A fixed, closed tree per project.** Top-level categories, some with one
+  level of subcategories, each with a one-line scope note. It is written
+  whole by `rts categories import <file.json>` from a file a person reviewed,
+  never piecemeal by a session. Import checks everything first (every
+  assignment names a stored map, every category exists, a category with
+  subcategories is filed into one of them, at most two also-listings, no map
+  left out, no map named like a category) and writes nothing unless all of it
+  is valid; `--dry-run` stops after the check. `rts categories export` prints
+  the tree and filings back in the same shape.
+- **Storage** is two tables in graph.db (`categories`, `feature_categories`),
+  created on open when missing. The schema version is left at 5, as with the
+  code reference cache, so an older rts sharing the graph keeps working; the
+  maps it saves show as "Not filed yet".
+- **The brief** shows the tree in place of the list of maps: every category
+  and subcategory with its count and scope note, and one line on how to use
+  it. Its maps' files are no longer hashed at session start. The tree is
+  most of the 8,000-character budget, so findings give way first, down to
+  titles only, and scope notes are cut only once no finding fits. With
+  steroidd's proposed tree (14 categories, 7 subcategories, 163 maps, about
+  5,300 characters of names and notes) and its 60 findings, the brief is
+  7,958 characters: the whole tree plus six finding titles, where it had six
+  findings in full before. A project without categories gets the brief it
+  had.
+- **`touchpoints`** resolves a name in this order: exact map name, exact
+  category or subcategory name ("Category / Subcategory", or the subcategory
+  alone when only one category has it), class or path, word search. A
+  top-level category with subcategories answers with them and the names of
+  their maps; any other category answers with its maps and a 140-character
+  summary each, also-listings marked. A search that finds nothing, or only
+  maps holding the words in their files or notes, ends with the category
+  names. A map opened by name says where it is filed. Maps without a
+  category are listed under "Not filed yet", so none is out of reach.
+- **`record_feature`** takes `category` (required for a new map in a
+  categorized project, kept on update when left out) and `also` (at most
+  two); an unknown category is refused with the valid ones. `project_map`
+  lists each category's maps.
+
+### How to measure it
+
+Every touchpoints call that answers with a category logs `answer:"category"`,
+`category` (what was browsed) and `matches` (how many maps it listed). When
+the session then opens one of those maps, that call logs `followed_category`.
+Once steroidd's tree is imported, compare per session over a few weeks:
+
+- the share of touchpoints calls that browse a category, against `suggest`
+  and `miss` answers before and after;
+- how often a category answer is followed by opening a map it listed (the
+  category led somewhere), and how often by a second category or a word
+  search (the first pick was wrong);
+- whether sessions that browse go on to explore less: fewer Explore agents
+  and reads between the touchpoints call and the first edit.

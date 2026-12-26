@@ -201,6 +201,11 @@ type Shown struct {
 	// cache for this answer (0 when it was current).
 	CodeLinks   []string
 	CodeScanned int
+
+	// Category is the category a category answer listed, as its path
+	// ("Category / Subcategory"), and CategoryMaps the maps it named.
+	Category     string
+	CategoryMaps []string
 }
 
 // TouchpointsShowing is Touchpoints that also returns what the answer
@@ -215,8 +220,15 @@ func TouchpointsShowing(db *sql.DB, projectRoot, checkout string, idx *index.Ind
 		depth = 2
 	}
 
+	// nil in a project without categories, which then answers as it always
+	// has.
+	tree, err := LoadTree(db)
+	if err != nil {
+		return "", Shown{}, err
+	}
+
 	var id int64
-	err := db.QueryRow("SELECT id FROM features WHERE name = ?", query).Scan(&id)
+	err = db.QueryRow("SELECT id FROM features WHERE name = ?", query).Scan(&id)
 	if err == nil {
 		f, err := load(db, id)
 		if err != nil {
@@ -228,6 +240,9 @@ func TouchpointsShowing(db *sql.DB, projectRoot, checkout string, idx *index.Ind
 		}
 		var buf strings.Builder
 		renderFeature(&buf, projectRoot, checkout, f)
+		if tree != nil {
+			insertFiling(&buf, tree, f.Name)
+		}
 		renderRelated(&buf, related)
 		shown := Shown{Map: f.Name}
 		for _, r := range related {
@@ -243,6 +258,12 @@ func TouchpointsShowing(db *sql.DB, projectRoot, checkout string, idx *index.Ind
 	}
 	if err != sql.ErrNoRows {
 		return "", Shown{}, err
+	}
+
+	if tree != nil {
+		if text, shown, ok := tree.answer(query); ok {
+			return text, shown, nil
+		}
 	}
 
 	// Only the main index is consulted for a class name here. Resolving a
@@ -264,7 +285,7 @@ func TouchpointsShowing(db *sql.DB, projectRoot, checkout string, idx *index.Ind
 	}
 
 	if len(features) == 0 && len(neighbours) == 0 {
-		text, err := searchText(db, query)
+		text, err := searchText(db, query, tree)
 		return text, Shown{}, err
 	}
 
@@ -350,8 +371,11 @@ func neighbourhood(db *sql.DB, ref string, depth int) ([]string, error) {
 const maxSearchHits = 8
 
 // searchText answers a query that names no feature and no mapped class:
-// the features it is about, by search, or what to do when none are.
-func searchText(db *sql.DB, query string) (string, error) {
+// the features it is about, by search, or what to do when none are. In a
+// project with categories, an answer that found nothing, or only maps whose
+// files or notes hold the words, ends with the category names, so the
+// session can browse by meaning instead of guessing more words.
+func searchText(db *sql.DB, query string, tree *Tree) (string, error) {
 	hits, err := Search(db, query, maxSearchHits)
 	if err != nil {
 		return "", err
@@ -377,7 +401,19 @@ func searchText(db *sql.DB, query string) (string, error) {
 		buf.WriteString("No features are mapped in this project yet.\n")
 		buf.WriteString("Explore it as usual, then save what you found with record_feature.\n")
 	}
+	if tree != nil && total > 0 && weakHits(hits, len(searchWords(query))) {
+		renderCategoryNames(&buf, tree)
+	}
 	return buf.String(), nil
+}
+
+// weakHits reports whether a search found nothing, or whether its best hit
+// scores under 3 a word, the weight of a word found in a summary: its words
+// were found mostly in member names and paths (2) or notes (1) rather than
+// its name (5) or summary (3). A name match can make up for a word found
+// only in files, so this is an average, not a rule about every word.
+func weakHits(hits []SearchHit, words int) bool {
+	return len(hits) == 0 || hits[0].score < 3*words
 }
 
 // oneLine collapses whitespace and cuts s to max bytes on a rune boundary.

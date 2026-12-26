@@ -344,3 +344,157 @@ func TestRender_StaysUnderTheHookLimitAndKeepsTheMapsFirst(t *testing.T) {
 		t.Error("project_map's full brief should hold more than the trimmed one")
 	}
 }
+
+// withCategories files every map withFeatures saved into a tree of
+// categories, subs subcategories under the first, each with a scope note of
+// noteChars characters, and leaves the last unfiled maps unfiled.
+func withCategories(t *testing.T, root string, cats, subs, noteChars, unfiled int) {
+	t.Helper()
+	db, err := graph.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	note := func(name string) string {
+		n := name + ": " + strings.Repeat("what belongs here and what does not. ", noteChars/36+1)
+		return strings.TrimSpace(n[:noteChars])
+	}
+	cf := &graph.CategoryFile{Assignments: map[string]graph.Assignment{}}
+	var leaves []graph.Placement
+	for i := 0; i < cats; i++ {
+		c := graph.CategorySpec{Name: fmt.Sprintf("Category %02d about reports", i)}
+		c.Description = note(c.Name)
+		if i == 0 {
+			for j := 0; j < subs; j++ {
+				s := graph.CategorySpec{Name: fmt.Sprintf("Subcategory %02d of boards", j)}
+				s.Description = note(s.Name)
+				c.Subcategories = append(c.Subcategories, s)
+				name := s.Name
+				leaves = append(leaves, graph.Placement{Category: c.Name, Subcategory: &name})
+			}
+		} else {
+			leaves = append(leaves, graph.Placement{Category: c.Name})
+		}
+		cf.Categories = append(cf.Categories, c)
+	}
+
+	summaries, err := graph.Summaries(db, root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, f := range summaries {
+		if i < unfiled {
+			continue
+		}
+		p := leaves[i%len(leaves)]
+		cf.Assignments[f.Name] = graph.Assignment{Category: p.Category, Subcategory: p.Subcategory, Also: []graph.Placement{}}
+	}
+	// The import files every map; the unfiled ones are unfiled after it,
+	// the way a map an older rts saved would be.
+	var skipped []string
+	for i, f := range summaries {
+		if i < unfiled {
+			skipped = append(skipped, f.Name)
+			p := leaves[0]
+			cf.Assignments[f.Name] = graph.Assignment{Category: p.Category, Subcategory: p.Subcategory, Also: []graph.Placement{}}
+		}
+	}
+	if _, problems, err := graph.ImportCategories(db, cf, false); err != nil || len(problems) > 0 {
+		t.Fatalf("import: %v %v", problems, err)
+	}
+	for _, name := range skipped {
+		if _, err := db.Exec("DELETE FROM feature_categories WHERE feature_id = (SELECT id FROM features WHERE name = ?)", name); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRender_ACategorizedProjectShowsTheTreeInsteadOfTheList(t *testing.T) {
+	root := project(t)
+	withFeatures(t, root, 12)
+	withCategories(t, root, 3, 2, 60, 1)
+
+	text := Render(root, Options{SkipStaleness: true})
+	for _, want := range []string{
+		"--- Mapped features (12) ---",
+		"Call touchpoints with a category name to list its maps",
+		"\n  Category 00 about reports (",
+		"\n    Subcategory 00 of boards (",
+		"\n  Category 01 about reports (",
+		") — Category 01 about reports: what belongs here",
+		"\n  Not filed yet (1)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the brief is missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "  feature 03 — ") || strings.Contains(text, "mapped 20") {
+		t.Errorf("with categories, the brief shows the tree, not each map:\n%s", text)
+	}
+
+	// project_map, which is not size-bound, lists each category's maps.
+	full := Render(root, Options{SkipStaleness: true, Full: true})
+	if strings.Count(full, "\n      feature ")+strings.Count(full, "\n    feature ") != 12 {
+		t.Errorf("project_map should list every map under its category:\n%s", full)
+	}
+}
+
+func TestRender_AFullSizeCategoryTreeStaysUnderTheHookLimit(t *testing.T) {
+	root := project(t)
+	withFeatures(t, root, 165)
+	// 14 categories, 7 subcategories under the first: 21 names and notes of
+	// about 5,300 characters, as in steroidd's tree.
+	withCategories(t, root, 14, 7, 228, 2)
+	for i := 0; i < 60; i++ {
+		if _, _, err := insight.Record(root, insight.Insight{
+			Title: fmt.Sprintf("Finding %02d about the codebase", i),
+			Body:  strings.Repeat("A long explanation of a non-obvious convention. ", 8),
+		}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db, err := graph.OpenExisting(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := graph.LoadTree(db)
+	_ = db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chars := 0
+	for _, c := range tree.Top {
+		chars += len(c.Name) + len(c.Description)
+		for _, s := range c.Subs {
+			chars += len(s.Name) + len(s.Description)
+		}
+	}
+	if chars < 5000 || chars > 5600 {
+		t.Fatalf("the test tree has %d characters of names and notes, want about 5,300", chars)
+	}
+
+	text := Render(root, Options{SkipStaleness: true})
+	t.Logf("brief: %d characters with a tree of %d characters of names and notes and %d maps; %d findings shown",
+		len(text), chars, tree.Total, strings.Count(text, "] Finding "))
+	if len(text) > briefBudget {
+		t.Errorf("the brief is %d characters, over the %d budget", len(text), briefBudget)
+	}
+	for _, c := range tree.Top {
+		if !strings.Contains(text, c.Name+" (") || !strings.Contains(text, c.Description) {
+			t.Errorf("the brief lost category %q or its note", c.Name)
+		}
+		for _, s := range c.Subs {
+			if !strings.Contains(text, s.Name+" (") || !strings.Contains(text, s.Description) {
+				t.Errorf("the brief lost subcategory %q or its note", s.Name)
+			}
+		}
+	}
+	if !strings.Contains(text, "=== rts project map") || !strings.Contains(text, "touchpoints —") {
+		t.Errorf("the tree should not push out the header or the tools:\n%s", text)
+	}
+	if !strings.Contains(text, "] Finding 59 about the codebase") {
+		t.Errorf("the newest findings should still be named, if only by title:\n%s", text)
+	}
+}

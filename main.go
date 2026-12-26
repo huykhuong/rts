@@ -84,6 +84,17 @@ func main() {
 		return
 	}
 
+	// `rts categories` — the category tree a project files its maps in.
+	// Written whole from a reviewed file, never by a session.
+	if len(os.Args) > 1 && os.Args[1] == "categories" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[rts categories] error: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(runCategories(index.ResolveRoot(cwd), os.Args[2:], os.Stdout, os.Stderr))
+	}
+
 	// If no arguments, try reading from Stdin (allows piping like: cat user.rb | rts)
 	stat, _ := os.Stdin.Stat()
 	if (stat.Mode() & os.ModeCharDevice) == 0 {
@@ -105,6 +116,10 @@ func main() {
 		fmt.Println("  rts voices list    List what colleagues said about each feature (or name one)")
 		fmt.Println("  rts voices remove ID  Delete one of them")
 		fmt.Println("  rts graph [NAME]   List the mapped features, or print one")
+		fmt.Println("  rts categories import [--dry-run] FILE")
+		fmt.Println("                     Replace the category tree the maps are filed in")
+		fmt.Println("  rts categories export")
+		fmt.Println("                     Print the category tree and every map's filing as JSON")
 		fmt.Println("  rts doctor         Health check")
 		fmt.Println("  rts mcp            Run the MCP server (invoked by Claude Code)")
 		fmt.Println("  rts hook           Run the hook (invoked by Claude Code)")

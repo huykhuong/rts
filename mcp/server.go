@@ -106,7 +106,9 @@ func Start(buildTime string) {
 const serverInstructions = "RTS keeps an index of this codebase and feature maps that earlier sessions saved. " +
 	"Before exploring a feature, reading around, or sending an Explore agent, call touchpoints with the feature's name " +
 	"or a word or two about the task (e.g. 'capsule', 'pdf sizing'): if it is mapped, you get its files, how they connect " +
-	"and what earlier sessions found in one call; if not, it says so. project_map gives the whole-project overview. " +
+	"and what earlier sessions found in one call; if not, it says so. When the session-start brief shows the maps filed by category, " +
+	"pick the category your task belongs in and call touchpoints with its name to list its maps, then with the map's name. " +
+	"project_map gives the whole-project overview. " +
 	"Read files with view_file (offset/limit for part of a big file), outline a big one with view_bionic_skeleton, pull out one method with view_bionic_method, " +
 	"search with search_text and find a definition with find_symbol, in place of Read, cat, grep or sed. " +
 	"When you have explored something no map covers, save it with record_feature so the next session can skip the exploring."
@@ -302,6 +304,7 @@ func handleToolsList(id json.RawMessage) {
 		Description: "Get the map of a feature — the classes and files that make it up and how they connect — in one call, instead of exploring the codebase to work it out. " +
 			"Call this BEFORE sending an Explore agent or reading around to understand a feature: if an earlier session mapped it, this answers in a few hundred tokens. " +
 			"Pass a feature name (the mapped features are listed at session start and in project_map) or a class name; a class returns the features it belongs to and what it connects to. " +
+			"In a project whose maps are filed by category (the session-start brief then shows the category tree), pass a category name ('Billing', or 'Billing / Invoices' for a subcategory) to list its maps with a line on each, and pick the one your task is about by meaning. " +
 			"Not sure what a feature is called, or whether one is mapped? Pass a word or two about your task (e.g. 'capsule', 'pdf sizing'): it searches every map's name, summary, notes and files and lists the ones that match. " +
 			"Unchanged members and their connections can be used as they are: the names were checked against the code when the map was saved. Members marked [changed] were edited since; confirm the connections around them before relying on them.",
 		InputSchema: InputSchema{
@@ -309,7 +312,7 @@ func handleToolsList(id json.RawMessage) {
 			Properties: map[string]Property{
 				"name": {
 					Type:        "string",
-					Description: "A feature name (e.g. 'board templates') or a class name (e.g. 'BoardTemplate').",
+					Description: "A feature name (e.g. 'board templates'), a category name (e.g. 'Billing' or 'Billing / Invoices'), a class name (e.g. 'BoardTemplate') or a word or two about the task.",
 				},
 				"depth": {
 					Type:        "integer",
@@ -328,6 +331,7 @@ func handleToolsList(id json.RawMessage) {
 			"Every class name and path is checked against the code, and a map with any name that doesn't resolve is refused whole with a list of what to fix. " +
 			"Saving a feature name that already exists replaces that map (the old one is kept in history), so send the complete map as you now understand it, not just the new parts. " +
 			"Check the mapped features first (listed at session start and in project_map): a map that mostly repeats an existing feature under a new name is refused. " +
+			"When the project files its maps by category (the session-start brief shows the tree), a new map needs a category; an update keeps its current one unless you pass another. " +
 			"Say in one line what you saved, after you save it.",
 		InputSchema: InputSchema{
 			Type: "object",
@@ -353,6 +357,15 @@ func handleToolsList(id json.RawMessage) {
 				"notes": {
 					Type:        "array",
 					Description: "Optional, at most 8: non-obvious facts the structure can't show (e.g. 'Templates are copied, not linked, so editing one never changes existing boards').",
+					Items:       &PropertyItems{Type: "string"},
+				},
+				"category": {
+					Type:        "string",
+					Description: "Where the map is filed, when the project has categories: a category name from the session-start tree, or 'Category / Subcategory' for a subcategory (the subcategory's name alone works when only one category has it). Required for a new map in such a project; leave it out on an update to keep the current one. An unknown name is refused with the valid ones. Ignored in a project without categories.",
+				},
+				"also": {
+					Type:        "array",
+					Description: "Optional, at most 2: other categories the map is also listed in, named like category. Leave it out on an update to keep the current ones; pass [] to clear them.",
 					Items:       &PropertyItems{Type: "string"},
 				},
 				"distinct_from": {

@@ -148,6 +148,10 @@ func open(path string) (*sql.DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if err := ensureCategoryTables(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("%s: adding the category tables: %w", path, err)
+	}
 	return db, nil
 }
 
