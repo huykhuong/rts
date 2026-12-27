@@ -75,11 +75,18 @@ var readOnlyGit = map[string]bool{
 	"name-rev": true, "reflog": true, "whatchanged": true, "grep": true, "show-ref": true,
 }
 
+// siblingNote joins the reason when the code is in a worktree kept beside the
+// main checkout: a relative path would quietly read the session's own copy.
+const siblingNote = " That code is in another worktree: give the tools its absolute path, " +
+	"or they read this session's own checkout."
+
 type bashScope struct {
 	cwd      string // "" once a cd went somewhere unknown
 	main     string // the main checkout
 	checkout string // the checkout cwd is in
 	home     string
+	siblings []string // the project's worktrees outside the main checkout
+	sibling  bool     // code in one of those was named
 	vars     map[string][]string
 
 	// listsCode marks pipelines in which an earlier command names project
@@ -96,6 +103,13 @@ func newBashScope(cwd string) *bashScope {
 	s.main = s.checkout
 	if i := strings.Index(s.checkout, string(filepath.Separator)+filepath.Join(".claude", "worktrees")+string(filepath.Separator)); i >= 0 {
 		s.main = s.checkout[:i]
+	} else {
+		s.main = index.ResolveRoot(s.checkout)
+	}
+	for _, dir := range index.Checkouts(s.main) {
+		if !isUnderCwd(dir, s.main) {
+			s.siblings = append(s.siblings, dir)
+		}
 	}
 	return s
 }
@@ -135,13 +149,17 @@ func bashDenyReason(command, cwd string) string {
 		reads = reads || e == readsCode
 		searches = searches || e == searchesCode
 	}
+	reason := ""
 	switch {
 	case searches:
-		return searchDenyMessage
+		reason = searchDenyMessage
 	case reads:
-		return denyMessage
+		reason = denyMessage
 	}
-	return ""
+	if reason != "" && s.sibling {
+		reason += siblingNote
+	}
+	return reason
 }
 
 // verbOf is a rough first word, for spotting wc before scopes are known.
@@ -418,6 +436,7 @@ func (s *bashScope) codePath(p string) bool {
 			return false
 		}
 	}
+	s.sibling = s.sibling || s.inSibling(abs)
 	return true
 }
 
@@ -434,7 +453,8 @@ func (s *bashScope) onDisk(p string) bool {
 }
 
 // projectRel returns abs relative to the checkout it is in, looking
-// through .claude/worktrees/<name>/ to the worktree's own paths.
+// through .claude/worktrees/<name>/ to the worktree's own paths, and into
+// the worktrees kept beside the main checkout.
 func (s *bashScope) projectRel(abs string) (string, bool) {
 	for _, root := range []string{s.checkout, s.main} {
 		if !isUnderCwd(abs, root) {
@@ -453,7 +473,25 @@ func (s *bashScope) projectRel(abs string) (string, bool) {
 		}
 		return rel, true
 	}
+	for _, root := range s.siblings {
+		if !isUnderCwd(abs, root) {
+			continue
+		}
+		if rel, err := filepath.Rel(root, abs); err == nil {
+			return rel, true
+		}
+	}
 	return "", false
+}
+
+// inSibling reports whether abs is in a worktree outside the main checkout.
+func (s *bashScope) inSibling(abs string) bool {
+	for _, root := range s.siblings {
+		if isUnderCwd(abs, root) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *bashScope) anyCode(paths []string) bool {
