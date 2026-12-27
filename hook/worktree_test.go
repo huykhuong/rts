@@ -50,3 +50,65 @@ func TestSessionContext_WorktreeUsesMainCheckoutsBrief(t *testing.T) {
 		}
 	}
 }
+
+// siblingProject is bashProject with a second linked worktree beside the main
+// checkout instead of under .claude/worktrees/, as Hangout keeps them
+// (hangout, hangout--some-job).
+func siblingProject(t *testing.T) (root, sibling string) {
+	t.Helper()
+	root, _ = bashProject(t)
+	sibling = asLinkedWorktree(t, root)
+	gitdir := filepath.Join(root, ".git", "worktrees", "wt")
+	writeProjectFile(t, gitdir, "gitdir", filepath.Join(sibling, ".git")+"\n")
+	writeProjectFile(t, root, ".rts/symbols.json", "{}")
+	writeProjectFile(t, sibling, "app/models/user.rb", "class User\nend\n")
+	writeProjectFile(t, sibling, "docs/guide.md", "# guide\n")
+	writeProjectFile(t, sibling, "tmp/out.log", "ok\n")
+	return root, sibling
+}
+
+// A worktree beside the main checkout holds the same project's code. Until
+// 2026-12-27 the hook knew only .claude/worktrees/, and every read of a
+// Hangout job's code, from a session in the main checkout, went through.
+func TestBashDenyReason_SiblingWorktree(t *testing.T) {
+	root, sibling := siblingProject(t)
+	outside := t.TempDir()
+	writeProjectFile(t, outside, "app/models/user.rb", "class Other\nend\n")
+
+	// (t.TempDir gives the two different parents, so the way over is worked out.)
+	rel, err := filepath.Rel(root, filepath.Join(sibling, "app/models/user.rb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied := []struct{ name, cwd, cmd string }{
+		{"by absolute path", root, "grep -n class " + sibling + "/app/models/user.rb"},
+		{"after a cd", root, "cd " + sibling + " && cat app/models/user.rb"},
+		{"by relative path", root, "sed -n 1,5p " + rel},
+		{"from inside it", sibling, "cat app/models/user.rb"},
+	}
+	for _, c := range denied {
+		got := bashDenyReason(c.cmd, c.cwd)
+		if got == "" {
+			t.Errorf("%s: allowed %q", c.name, c.cmd)
+		} else if !strings.Contains(got, "absolute path") {
+			t.Errorf("%s: the reason doesn't say to give the tools the worktree's absolute path: %s", c.name, got)
+		}
+	}
+	if got := bashDenyReason("cat "+root+"/app/models/user.rb", sibling); got == "" {
+		t.Error("the main checkout's code, read from the sibling, was allowed")
+	}
+	if got := bashDenyReason("cat app/models/user.rb", root); strings.Contains(got, "absolute path") {
+		t.Errorf("a read in the session's own checkout needs no word on worktrees: %s", got)
+	}
+
+	for _, c := range []struct{ name, cwd, cmd string }{
+		{"its docs", root, "cat " + sibling + "/docs/guide.md"},
+		{"its tmp", root, "grep ok " + sibling + "/tmp/out.log"},
+		{"its tests", root, "cd " + sibling + " && npm test 2>&1 | grep fail"},
+		{"an unrelated project", root, "cat " + outside + "/app/models/user.rb"},
+	} {
+		if got := bashDenyReason(c.cmd, c.cwd); got != "" {
+			t.Errorf("%s: denied %q: %s", c.name, c.cmd, got)
+		}
+	}
+}
